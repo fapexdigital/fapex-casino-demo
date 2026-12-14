@@ -9,3 +9,6 @@ casino.db-wal
 _descartado/
 deploy/fapex-deploy.zip
 node_modules/
+
+# capturas de verificacion locales
+capturas/

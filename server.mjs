@@ -842,11 +842,11 @@ function ownGamesShowcase() {
     </a>
 
     <a class="own-card" href="/ruleta" aria-label="Jugar Ruleta europea con saldo real de la demo">
-      <span class="own-card-art own-card-art-ruleta" aria-hidden="true">
-        <span class="own-card-ball">0</span>
-        <span class="own-card-ball is-red">17</span>
-        <span class="own-card-ball is-black">32</span>
-        <span class="own-card-ball is-red">3</span>
+      <span class="own-card-art own-card-art-cover own-card-cover-ruleta" aria-hidden="true">
+        <img class="own-card-art-bg own-card-art-bg-ruleta" src="/public/own-covers/ruleta-preview.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
+        <span class="own-card-art-shade" aria-hidden="true"></span>
+        <img class="own-card-art-title own-card-art-title-ruleta" src="/public/own-covers/ruleta-title.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
+        <span class="own-card-art-tag">35:1</span>
       </span>
       <span class="own-card-top">
         <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
@@ -1962,8 +1962,33 @@ function pageCrash(user) {
   var lastWinSet = false;
   var lastHead = null;
   var layoutInsets = { top: 190, bottom: 150 };
+  var SOUND_KEY = 'fapex.crash.sound';
+  var AUDIO_VOL = 0.5; // volumen general moderado (el master queda en 1/0 para el mute)
   var soundOn = true;
+  try {
+    if (window.localStorage && localStorage.getItem(SOUND_KEY) === 'off') soundOn = false;
+  } catch (e) { /* almacenamiento opcional */ }
   var audioCtx = null;
+  var masterGain = null; // master: 1 = sonido, 0 = silenciado
+  var volumeGain = null;
+  var sfxBus = null;
+  var noiseBuf = null;
+  var lastWaitSec = 0;
+  var flight = null;
+  var nextFlightPulse = 0;
+  var nextFlightParam = 0;
+  var ambient = null;
+  var lastBotSound = 0;
+  // Observabilidad (tests headless): eventos de sonido disparados y nodos WebAudio creados.
+  var crashAudio = {
+    events: {},
+    nodes: 0,
+    get ctx() { return audioCtx; },
+    get master() { return masterGain; },
+    get muted() { return !soundOn; },
+    get loops() { return { flight: !!flight, ambient: !!ambient }; }
+  };
+  try { window.__crashAudio = crashAudio; } catch (e) { /* nada */ }
   var sse = null;
 
   var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
@@ -2041,62 +2066,452 @@ function pageCrash(user) {
     return compactUI() ? ('En vuelo · #' + n) : ('En vuelo · Ronda #' + n);
   }
 
-  /* ---------- Sonido sintetizado (WebAudio, sin archivos externos) ---------- */
+  /* ---------- Sonido sintetizado (WebAudio, sin archivos externos) ----------
+     Cadena: voces → sfxBus → compresor → volumeGain (volumen general) → masterGain (1/0)
+     → destination. El AudioContext se crea recién con el primer gesto del usuario. */
 
-  function ensureAudio() {
+  function audioCount(name) { crashAudio.events[name] = (crashAudio.events[name] || 0) + 1; }
+
+  // Crea (o reanuda) el contexto. Se invoca SOLO desde gestos del usuario o al desmutear.
+  function primeAudio() {
     if (!soundOn) return null;
     try {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
-      if (!audioCtx) audioCtx = new AC();
-      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (!audioCtx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        var ac = new AC();
+        var bus = ac.createGain();
+        bus.gain.value = 1;
+        var comp = ac.createDynamicsCompressor();
+        if (comp.threshold) {
+          comp.threshold.value = -16;
+          comp.knee.value = 22;
+          comp.ratio.value = 8;
+          comp.attack.value = 0.004;
+          comp.release.value = 0.22;
+        }
+        var volNode = ac.createGain();
+        volNode.gain.value = AUDIO_VOL;
+        var master = ac.createGain();
+        master.gain.value = 1;
+        bus.connect(comp);
+        comp.connect(volNode);
+        volNode.connect(master);
+        master.connect(ac.destination);
+        audioCtx = ac;
+        sfxBus = bus;
+        volumeGain = volNode;
+        masterGain = master;
+        noiseBuf = null;
+      }
+      if (audioCtx.state === 'suspended') {
+        var p = audioCtx.resume();
+        if (p && p.catch) p.catch(function () {});
+      }
       return audioCtx;
-    } catch (e) { return null; }
+    } catch (e) {
+      audioCtx = null; sfxBus = null; volumeGain = null; masterGain = null;
+      return null;
+    }
   }
-  function blip(freq, dur, type, vol, delay) {
-    var ac = ensureAudio();
-    if (!ac) return;
+
+  // ¿Hay audio utilizable ahora? Nunca crea el contexto (política de autoplay).
+  function audioReady() {
+    if (!soundOn || !audioCtx) return false;
+    try {
+      if (audioCtx.state === 'suspended') {
+        var p = audioCtx.resume();
+        if (p && p.catch) p.catch(function () {});
+      }
+      return audioCtx.state !== 'closed';
+    } catch (e) { return false; }
+  }
+
+  // Master gain: 1 = sonido, 0 = silenciado (todo el audio pasa por acá).
+  function setMaster(on) {
+    if (!audioCtx || !masterGain) return;
+    try {
+      var t = audioCtx.currentTime;
+      var g = masterGain.gain;
+      var target = on ? 1 : 0;
+      if (g.cancelScheduledValues) g.cancelScheduledValues(t);
+      if (g.setValueAtTime && g.linearRampToValueAtTime) {
+        g.setValueAtTime(g.value, t);
+        g.linearRampToValueAtTime(target, t + 0.018);
+      } else {
+        g.value = target;
+      }
+    } catch (e) { try { masterGain.gain.value = on ? 1 : 0; } catch (e2) { /* opcional */ } }
+  }
+
+  function getNoise(ac) {
+    if (noiseBuf && noiseBuf.sampleRate === ac.sampleRate) return noiseBuf;
+    var len = Math.floor(ac.sampleRate * 2);
+    var buf = ac.createBuffer(1, len, ac.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    noiseBuf = buf;
+    return buf;
+  }
+
+  // Oscilador con envolvente attack → hold → release. opts: { to, delay, attack, hold, lp, bus }
+  function tone(freq, dur, type, vol, delay, opts) {
+    if (!audioReady()) return null;
+    var ac = audioCtx;
+    opts = opts || {};
     try {
       var t0 = ac.currentTime + (delay || 0);
+      var atk = Math.min(dur * 0.5, opts.attack != null ? opts.attack : 0.008);
+      if (atk < 0.002) atk = 0.002;
+      var peak = Math.max(0.0002, vol || 0.05);
       var o = ac.createOscillator();
       var g = ac.createGain();
       o.type = type || 'sine';
-      o.frequency.setValueAtTime(freq, t0);
+      o.frequency.setValueAtTime(Math.max(20, freq), t0);
+      if (opts.to) o.frequency.exponentialRampToValueAtTime(Math.max(20, opts.to), t0 + dur);
       g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(vol || 0.05, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(peak, t0 + atk);
+      var hold = Math.max(0, Math.min(opts.hold || 0, dur - atk - 0.02));
+      if (hold > 0) g.gain.setValueAtTime(peak, t0 + atk + hold);
       g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       o.connect(g);
-      g.connect(ac.destination);
-      o.start(t0);
-      o.stop(t0 + dur + 0.04);
-    } catch (e) { /* audio opcional */ }
-  }
-  function soundBet() { blip(220, 0.09, 'triangle', 0.05, 0); blip(330, 0.12, 'triangle', 0.045, 0.07); }
-  function soundCash() { blip(523, 0.1, 'sine', 0.055, 0); blip(659, 0.1, 'sine', 0.055, 0.08); blip(784, 0.18, 'sine', 0.055, 0.16); }
-  function soundCrash() {
-    var ac = ensureAudio();
-    if (!ac) return;
-    try {
-      var dur = 0.48;
-      var buf = ac.createBuffer(1, Math.floor(ac.sampleRate * dur), ac.sampleRate);
-      var d = buf.getChannelData(0);
-      for (var i = 0; i < d.length; i++) {
-        var p = i / d.length;
-        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - p, 2);
+      if (opts.lp && typeof ac.createBiquadFilter === 'function') {
+        var f = ac.createBiquadFilter();
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(opts.lp, t0);
+        g.connect(f);
+        f.connect(opts.bus || sfxBus || masterGain);
+      } else {
+        g.connect(opts.bus || sfxBus || masterGain);
       }
+      o.start(t0);
+      o.stop(t0 + dur + 0.05);
+      crashAudio.nodes++;
+      return o;
+    } catch (e) { return null; }
+  }
+
+  // Ruido filtrado con barrido opcional. opts: { dur, vol, delay, type, f, f2, q, attack, bus }
+  function noiseBurst(opts) {
+    if (!audioReady()) return null;
+    var ac = audioCtx;
+    opts = opts || {};
+    try {
+      var t0 = ac.currentTime + (opts.delay || 0);
+      var dur = opts.dur || 0.2;
+      var atk = Math.min(dur * 0.5, opts.attack != null ? opts.attack : 0.005);
+      if (atk < 0.002) atk = 0.002;
       var src = ac.createBufferSource();
-      src.buffer = buf;
+      src.buffer = getNoise(ac);
+      src.loop = true;
       var f = ac.createBiquadFilter();
-      f.type = 'lowpass';
-      f.frequency.setValueAtTime(950, ac.currentTime);
-      f.frequency.exponentialRampToValueAtTime(110, ac.currentTime + dur);
+      f.type = opts.type || 'lowpass';
+      f.frequency.setValueAtTime(Math.max(20, opts.f || 1200), t0);
+      if (opts.f2) f.frequency.exponentialRampToValueAtTime(Math.max(20, opts.f2), t0 + dur);
+      f.Q.value = opts.q != null ? opts.q : 0.8;
       var g = ac.createGain();
-      g.gain.value = 0.1;
+      var vol = Math.max(0.0002, opts.vol || 0.08);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(vol, t0 + atk);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       src.connect(f);
       f.connect(g);
-      g.connect(ac.destination);
-      src.start();
+      g.connect(opts.bus || sfxBus || masterGain);
+      src.start(t0, Math.random() * 1.5);
+      src.stop(t0 + dur + 0.05);
+      crashAudio.nodes++;
+      return { src: src, gain: g, filter: f };
+    } catch (e) { return null; }
+  }
+
+  function blip(freq, dur, type, vol, delay) { return tone(freq, dur, type, vol, delay); }
+
+  /* --- Espera: tick de reloj suave cada segundo --- */
+  function soundWaitTick() {
+    if (!audioReady()) return;
+    audioCount('waitTick');
+    tone(1250, 0.045, 'sine', 0.03, 0, { attack: 0.003 });
+    tone(625, 0.055, 'triangle', 0.016, 0, { attack: 0.003 });
+  }
+
+  /* --- Últimos 3 segundos: beeps más marcados, suben hacia el despegue --- */
+  function soundCountBeep(n) {
+    if (!audioReady()) return;
+    audioCount('countBeep');
+    var step = Math.max(0, Math.min(2, 3 - Number(n))); // 3→0, 2→1, 1→2
+    var f = 600 + step * 130;
+    tone(f, 0.16, 'triangle', 0.085, 0, { attack: 0.006, hold: 0.05 });
+    tone(f * 2, 0.1, 'sine', 0.03, 0, { attack: 0.006 });
+    if (step >= 2) tone(f * 1.5, 0.2, 'sine', 0.045, 0.09, { attack: 0.008 });
+  }
+
+  /* --- Despegue: beeps de arranque + barrido de motor/ruido (~1,2 s) --- */
+  function soundTakeoff() {
+    if (!audioReady()) return;
+    audioCount('takeoff');
+    tone(440, 0.11, 'triangle', 0.075, 0, { attack: 0.008, hold: 0.04 });
+    tone(660, 0.11, 'triangle', 0.078, 0.085, { attack: 0.008, hold: 0.04 });
+    tone(990, 0.26, 'triangle', 0.07, 0.17, { attack: 0.012, to: 1320 });
+    tone(495, 0.26, 'sine', 0.045, 0.17, { attack: 0.012, to: 660 });
+    noiseBurst({ dur: 1.15, vol: 0.13, f: 170, f2: 1900, type: 'bandpass', q: 0.7, attack: 0.32 });
+    noiseBurst({ dur: 1.0, vol: 0.09, f: 90, f2: 480, type: 'lowpass', attack: 0.2 });
+    tone(44, 1.2, 'sawtooth', 0.1, 0, { to: 128, attack: 0.18, lp: 420 });
+    tone(66, 1.2, 'triangle', 0.06, 0.2, { to: 180, attack: 0.16 });
+  }
+
+  /* --- Vuelo: lecho de motor + soplo de aire + pulsos que se aceleran con el multiplicador --- */
+  function startFlightAudio() {
+    if (!soundOn || !audioCtx || flight || audioCtx.state === 'closed') return;
+    var ac = audioCtx;
+    try {
+      var t = ac.currentTime;
+      var o1 = ac.createOscillator();
+      o1.type = 'sawtooth';
+      o1.frequency.value = 56;
+      var o2 = ac.createOscillator();
+      o2.type = 'triangle';
+      o2.frequency.value = 84;
+      var lp = ac.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 260;
+      lp.Q.value = 0.9;
+      var eg = ac.createGain();
+      eg.gain.setValueAtTime(0.0001, t);
+      eg.gain.exponentialRampToValueAtTime(0.045, t + 0.35);
+      o1.connect(lp); o2.connect(lp); lp.connect(eg); eg.connect(sfxBus);
+      o1.start(t); o2.start(t);
+      var nsrc = ac.createBufferSource();
+      nsrc.buffer = getNoise(ac);
+      nsrc.loop = true;
+      var nf = ac.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.value = 240;
+      nf.Q.value = 0.55;
+      var ng = ac.createGain();
+      ng.gain.setValueAtTime(0.0001, t);
+      ng.gain.exponentialRampToValueAtTime(0.028, t + 0.45);
+      nsrc.connect(nf); nf.connect(ng); ng.connect(sfxBus);
+      nsrc.start(t, Math.random());
+      crashAudio.nodes += 5;
+      flight = { o1: o1, o2: o2, lp: lp, eg: eg, nsrc: nsrc, nf: nf, ng: ng };
+      nextFlightPulse = 0;
+      nextFlightParam = 0;
+    } catch (e) { flight = null; }
+  }
+
+  function stopFlightAudio(fade) {
+    nextFlightPulse = 0;
+    nextFlightParam = 0;
+    if (!flight) return;
+    var f = flight;
+    flight = null;
+    try {
+      var ac = audioCtx;
+      if (ac && fade !== false) {
+        var t = ac.currentTime;
+        try { f.eg.gain.cancelScheduledValues(t); f.eg.gain.setTargetAtTime(0.0001, t, 0.03); } catch (e) {}
+        try { f.ng.gain.cancelScheduledValues(t); f.ng.gain.setTargetAtTime(0.0001, t, 0.03); } catch (e) {}
+        f.o1.stop(t + 0.2); f.o2.stop(t + 0.2); f.nsrc.stop(t + 0.2);
+      } else {
+        f.o1.stop(); f.o2.stop(); f.nsrc.stop();
+      }
+    } catch (e) { /* ya detenidos */ }
+  }
+
+  // Se llama desde el rAF (liviano): ajusta el motor y dispara pulsos según liveMult.
+  function stepFlightAudio(nowP) {
+    if (state !== 'running' || !soundOn || !audioCtx || document.hidden) {
+      if (flight) stopFlightAudio();
+      return;
+    }
+    if (!flight) startFlightAudio();
+    if (!flight) return;
+    var mult = liveMult > 1 ? liveMult : 1;
+    var tension = Math.min(1, Math.max(0, Math.log(mult) / Math.log(8))); // 1×→0, 8×→1
+    try {
+      if (nowP >= nextFlightParam) {
+        nextFlightParam = nowP + 110;
+        var t = audioCtx.currentTime;
+        flight.o1.frequency.setTargetAtTime(56 + 20 * tension, t, 0.12);
+        flight.o2.frequency.setTargetAtTime(84 + 34 * tension, t, 0.12);
+        flight.lp.frequency.setTargetAtTime(250 + 480 * tension, t, 0.12);
+        flight.eg.gain.setTargetAtTime(0.042 + 0.03 * tension, t, 0.12);
+        flight.nf.frequency.setTargetAtTime(240 + 560 * tension, t, 0.12);
+        flight.ng.gain.setTargetAtTime(0.026 + 0.026 * tension, t, 0.12);
+      }
+      if (!nextFlightPulse) nextFlightPulse = nowP + 80;
+      if (nowP >= nextFlightPulse) {
+        var interval = 0.62 - 0.47 * tension; // 0,62 s a 1× → 0,15 s a 8×
+        nextFlightPulse = nowP + interval * 1000;
+        var freq = 250 + 230 * tension;
+        audioCount('flightPulse');
+        tone(freq, 0.075, 'sine', 0.038 + 0.012 * tension, 0, { attack: 0.008 });
+        tone(freq * 1.5, 0.06, 'triangle', 0.016 + 0.006 * tension, 0, { attack: 0.008 });
+      }
     } catch (e) { /* audio opcional */ }
+  }
+
+  /* --- Ambiente: murmullo suave de la sala mientras se apuesta --- */
+  function startAmbientAudio() {
+    if (!soundOn || !audioCtx || ambient || audioCtx.state === 'closed') return;
+    var ac = audioCtx;
+    try {
+      var t = ac.currentTime;
+      var src = ac.createBufferSource();
+      src.buffer = getNoise(ac);
+      src.loop = true;
+      var f = ac.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.value = 420;
+      f.Q.value = 0.6;
+      var g = ac.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.02, t + 0.7);
+      var lfo = ac.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.value = 0.33;
+      var lg = ac.createGain();
+      lg.gain.value = 0.006;
+      lfo.connect(lg); lg.connect(g.gain);
+      lfo.start(t);
+      src.connect(f); f.connect(g); g.connect(sfxBus);
+      src.start(t, Math.random());
+      crashAudio.nodes += 4;
+      ambient = { src: src, f: f, g: g, lfo: lfo, lg: lg };
+    } catch (e) { ambient = null; }
+  }
+
+  function stopAmbientAudio() {
+    if (!ambient) return;
+    var a = ambient;
+    ambient = null;
+    try {
+      var ac = audioCtx;
+      var t = ac ? ac.currentTime : 0;
+      if (ac) {
+        try { a.g.gain.cancelScheduledValues(t); a.g.gain.setTargetAtTime(0.0001, t, 0.05); } catch (e) {}
+        try { a.lg.gain.setTargetAtTime(0.0001, t, 0.04); } catch (e) {}
+      }
+      a.src.stop(t + 0.25);
+      a.lfo.stop(t + 0.25);
+    } catch (e) { /* ya detenidos */ }
+  }
+
+  function stepAmbientAudio() {
+    if (state === 'waiting' && round && connected && soundOn && audioCtx && !document.hidden) {
+      if (!ambient) startAmbientAudio();
+    } else if (ambient) {
+      stopAmbientAudio();
+    }
+  }
+
+  // Sonidos muy suaves de la sala (bots): no compiten con los propios.
+  function soundBotBet() {
+    if (!audioReady()) return;
+    var nowP = performance.now();
+    if (nowP - lastBotSound < 170) return;
+    lastBotSound = nowP;
+    audioCount('botBet');
+    tone(360 + Math.random() * 260, 0.055, 'triangle', 0.016, 0, { attack: 0.004 });
+  }
+  function soundBotCash() {
+    if (!audioReady()) return;
+    var nowP = performance.now();
+    if (nowP - lastBotSound < 260) return;
+    lastBotSound = nowP;
+    audioCount('botCash');
+    tone(1560, 0.07, 'sine', 0.016, 0, { attack: 0.004 });
+    tone(2080, 0.09, 'sine', 0.014, 0.05, { attack: 0.004 });
+  }
+
+  /* --- Apuesta: click de ficha, confirmación y "quitar" --- */
+  function soundChip() {
+    if (!audioReady()) return;
+    audioCount('chip');
+    noiseBurst({ dur: 0.028, vol: 0.035, type: 'highpass', f: 2600, attack: 0.002 });
+    tone(940, 0.05, 'triangle', 0.035, 0, { attack: 0.003 });
+  }
+  function soundBet() {
+    if (!audioReady()) return;
+    audioCount('bet');
+    noiseBurst({ dur: 0.03, vol: 0.045, type: 'highpass', f: 2200, attack: 0.002 });
+    tone(587, 0.08, 'triangle', 0.065, 0, { attack: 0.006, hold: 0.02 });
+    tone(880, 0.15, 'triangle', 0.065, 0.065, { attack: 0.006, hold: 0.03 });
+    tone(1174.7, 0.18, 'sine', 0.028, 0.07, { attack: 0.006 });
+  }
+  function soundUnbet() {
+    if (!audioReady()) return;
+    audioCount('unbet');
+    tone(520, 0.07, 'triangle', 0.045, 0, { attack: 0.004, to: 360 });
+    noiseBurst({ dur: 0.025, vol: 0.025, type: 'highpass', f: 1800, attack: 0.002, delay: 0.01 });
+  }
+
+  /* --- Cobro: "cha-ching" + monedas --- */
+  function soundCash() {
+    if (!audioReady()) return;
+    audioCount('cashout');
+    // "cha": campanita brillante
+    tone(1318.5, 0.11, 'sine', 0.09, 0, { attack: 0.004 });
+    tone(1975.5, 0.14, 'triangle', 0.04, 0.008, { attack: 0.004 });
+    noiseBurst({ dur: 0.09, vol: 0.03, type: 'highpass', f: 5200, attack: 0.004, delay: 0.005 });
+    // "ching": notas cristalinas + monedas cayendo
+    tone(1661.2, 0.24, 'sine', 0.085, 0.075, { attack: 0.004 });
+    tone(2217.5, 0.22, 'sine', 0.045, 0.075, { attack: 0.004 });
+    tone(3322.4, 0.16, 'sine', 0.022, 0.08, { attack: 0.004 });
+    noiseBurst({ dur: 0.14, vol: 0.035, type: 'highpass', f: 6000, attack: 0.004, delay: 0.075 });
+    var coins = [2637, 3136, 2349, 3520, 2794, 3951];
+    for (var i = 0; i < coins.length; i++) {
+      tone(coins[i], 0.07, 'sine', 0.028, 0.14 + i * 0.042 + Math.random() * 0.02, { attack: 0.004 });
+    }
+  }
+
+  /* --- Explosión: boom grave + ruido + escombros --- */
+  function soundCrash() {
+    if (!audioReady()) return;
+    audioCount('crash');
+    stopFlightAudio(false);
+    stopAmbientAudio();
+    tone(120, 0.95, 'sine', 0.34, 0, { attack: 0.005, to: 30 });
+    tone(68, 0.7, 'triangle', 0.17, 0, { attack: 0.006, to: 26 });
+    tone(220, 0.45, 'sawtooth', 0.05, 0, { attack: 0.006, to: 42, lp: 600 });
+    noiseBurst({ dur: 0.85, vol: 0.22, type: 'lowpass', f: 1800, f2: 90, q: 0.9, attack: 0.004 });
+    noiseBurst({ dur: 0.5, vol: 0.06, type: 'bandpass', f: 3200, f2: 500, q: 0.8, attack: 0.004, delay: 0.02 });
+    for (var i = 0; i < 5; i++) {
+      noiseBurst({ dur: 0.08 + Math.random() * 0.08, vol: 0.035, type: 'bandpass', f: 900 + Math.random() * 1800, q: 1.6, attack: 0.004, delay: 0.18 + i * 0.085 + Math.random() * 0.04 });
+    }
+  }
+
+  /* --- Botón de sonido: master gain 0/1, estado visible y preferencia persistente --- */
+  function refreshSoundUi() {
+    if (!soundBtn) return;
+    soundBtn.classList.toggle('is-muted', !soundOn);
+    soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    soundBtn.setAttribute('aria-label', soundOn ? 'Silenciar sonidos del juego' : 'Activar sonidos del juego');
+    soundBtn.title = soundOn ? 'Sonido activado · clic para silenciar' : 'Sonido silenciado · clic para activar';
+  }
+
+  function setSoundOn(on) {
+    soundOn = !!on;
+    try { if (window.localStorage) localStorage.setItem(SOUND_KEY, soundOn ? 'on' : 'off'); } catch (e) { /* opcional */ }
+    refreshSoundUi();
+    if (soundOn) {
+      primeAudio();
+      setMaster(true);
+      audioCount('unmute');
+      tone(660, 0.09, 'sine', 0.05, 0.02, { attack: 0.005 });
+      tone(990, 0.12, 'sine', 0.04, 0.09, { attack: 0.005 });
+    } else {
+      audioCount('mute');
+      stopFlightAudio(true);
+      stopAmbientAudio();
+      setMaster(false);
+    }
+  }
+
+  // Primer gesto (pointer/tecla/click/touch): habilita el AudioContext si el sonido está activo.
+  function onFirstGesture() {
+    if (!soundOn) return;
+    primeAudio();
   }
 
   /* ---------- Colores del multiplicador (gris → dorado → naranja → rojo) ---------- */
@@ -2665,6 +3080,7 @@ function pageCrash(user) {
     emitAcc = 0;
     lastMultText = '';
     lastPotText = '';
+    lastWaitSec = 0;
     clearEndFx();
     shipEl.classList.add('is-idle');
     // La nave aterriza/aparece de nuevo sobre la base al arrancar la espera.
@@ -2737,12 +3153,11 @@ function pageCrash(user) {
         screenEl.classList.remove('is-liftoff');
         if (state === 'running') { countEl.classList.remove('is-go'); countEl.textContent = ''; }
       }, 950);
-      if (!REDUCED) {
-        if (lastHead) emitTrail(lastHead.x, lastHead.y + shipH * 0.3, 0, 26, 'boom');
-        blip(392, 0.14, 'sawtooth', 0.035, 0);
-        blip(587, 0.16, 'sawtooth', 0.04, 0.08);
-        blip(880, 0.24, 'triangle', 0.05, 0.17);
-      }
+      if (!REDUCED && lastHead) emitTrail(lastHead.x, lastHead.y + shipH * 0.3, 0, 26, 'boom');
+      // Beeps de arranque + barrido de motor/ruido; el lecho de vuelo sigue en stepFlightAudio.
+      soundTakeoff();
+      lastWaitSec = 0;
+      startFlightAudio();
     } else {
       runStartPerf = performance.now() - 5000;
       shipEl.classList.remove('is-boost');
@@ -2982,6 +3397,7 @@ function pageCrash(user) {
     b.isBot = !!d.isBot;
     b.betCents = Number(d.betCents);
     b.autoCashoutX100 = d.autoCashoutX100 == null ? null : Number(d.autoCashoutX100);
+    if (d.isBot) soundBotBet();
     renderLive();
   }
 
@@ -2991,6 +3407,7 @@ function pageCrash(user) {
     b.status = 'cashed_out';
     b.cashoutMultX100 = Number(d.multiplierX100);
     b.payoutCents = Number(d.winCents);
+    if (d.isBot) soundBotCash();
     renderLive();
     if (myBet && Number(myBet.betId) === Number(d.betId)) {
       myBet.status = 'cashed_out';
@@ -3234,6 +3651,16 @@ function pageCrash(user) {
     if (state === 'waiting' && round) {
       var remainMs = Math.max(0, phaseEndsAt - nowServer());
       var finalSec = remainMs > 0 && remainMs <= 3000;
+      // Reloj de la espera sincronizado con el server: tick suave cada segundo y
+      // beeps marcados en los últimos 3 s (mismo ceil que usa el número en pantalla).
+      var secLeft = remainMs > 0 ? Math.ceil(remainMs / 1000) : 0;
+      if (secLeft !== lastWaitSec) {
+        lastWaitSec = secLeft;
+        if (secLeft > 0) {
+          if (remainMs <= 3000) soundCountBeep(secLeft);
+          else soundWaitTick();
+        }
+      }
       if (finalSec !== lastFinal) {
         lastFinal = finalSec;
         screenEl.classList.toggle('is-final', finalSec);
@@ -3255,7 +3682,6 @@ function pageCrash(user) {
           countEl.classList.remove('is-pop');
           void countEl.offsetWidth;
           countEl.classList.add('is-pop');
-          if (!REDUCED) blip(570 + (3 - Number(digit)) * 110, 0.12, 'sine', 0.05, 0);
         }
       }
       var txt = (remainMs / 1000).toFixed(1) + 's';
@@ -3298,6 +3724,10 @@ function pageCrash(user) {
         }
       }
     }
+
+    // Audio de fondo (liviano): murmullo en espera y motor/pulsos en vuelo.
+    stepAmbientAudio();
+    stepFlightAudio(nowP);
 
     // Fondo en parallax: estrellas y nebulosa se desplazan hacia atrás; la nave queda centrada.
     var speed = 0;
@@ -3457,10 +3887,10 @@ function pageCrash(user) {
     helpBtn.setAttribute('aria-expanded', 'false');
   }
 
-  soundBtn.addEventListener('click', function () {
-    soundOn = !soundOn;
-    soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
-    if (soundOn) blip(660, 0.09, 'sine', 0.05, 0);
+  if (soundBtn) soundBtn.addEventListener('click', function () { setSoundOn(!soundOn); });
+  // El AudioContext sólo se crea/reanuda con gestos reales del usuario (política de autoplay).
+  ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'click'].forEach(function (evt) {
+    document.addEventListener(evt, onFirstGesture, { capture: true, passive: true });
   });
 
   helpBtn.addEventListener('click', function () {
@@ -3543,6 +3973,17 @@ function pageCrash(user) {
     quickBtns[i].addEventListener('click', function (ev) {
       if (state !== 'waiting' || myBet) return;
       var cents = Number(ev.currentTarget.dataset.cents);
+      var wasActive = ev.currentTarget.classList.contains('is-active');
+      // Clic en la ficha ya activa = quitarla (sin tocar el monto escrito).
+      if (wasActive) {
+        for (var j0 = 0; j0 < quickBtns.length; j0++) {
+          quickBtns[j0].classList.remove('is-active');
+          quickBtns[j0].setAttribute('aria-pressed', 'false');
+        }
+        showError('');
+        soundUnbet();
+        return;
+      }
       input.value = (cents / 100).toFixed(2);
       for (var j = 0; j < quickBtns.length; j++) {
         var active = quickBtns[j] === ev.currentTarget;
@@ -3550,6 +3991,7 @@ function pageCrash(user) {
         quickBtns[j].setAttribute('aria-pressed', active ? 'true' : 'false');
       }
       showError('');
+      soundChip();
       updateActionButton();
     });
   }
@@ -3568,20 +4010,25 @@ function pageCrash(user) {
     computeAutoState();
     syncAutoLock();
   }
-  autoEl.addEventListener('change', onAutoChange);
-  auto2El.addEventListener('change', onAutoChange);
+  autoEl.addEventListener('change', function () { if (autoEl.checked) soundChip(); else soundUnbet(); onAutoChange(); });
+  auto2El.addEventListener('change', function () { if (auto2El.checked) soundChip(); else soundUnbet(); onAutoChange(); });
   autoTargetEl.addEventListener('input', onAutoChange);
   autoTarget2El.addEventListener('input', onAutoChange);
 
   window.addEventListener('resize', resizeCanvas);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) {
+    if (document.hidden) {
+      // Pestaña oculta: no dejar motor/murmullo sonando de fondo.
+      stopFlightAudio(false);
+      stopAmbientAudio();
+    } else {
       resizeCanvas();
       if (connected) refreshSnapshot();
     }
   });
   window.addEventListener('pagehide', function () {
     try { if (sse) sse.close(); } catch (e) { /* nada */ }
+    try { stopFlightAudio(false); stopAmbientAudio(); } catch (e) { /* nada */ }
   });
 
   /* ---------- Nave: sprite de la portada con fallback al SVG propio ---------- */
@@ -3611,6 +4058,7 @@ function pageCrash(user) {
 
   /* ---------- Init ---------- */
 
+  refreshSoundUi();
   computeAutoState();
   updateActionButton();
   renderPills();
@@ -3726,11 +4174,104 @@ function pageRuleta(user) {
     )
     .join('');
 
+  // Miniaturas SVG propias para alternar Paño <-> Pista (sin texto toggle).
+  const miniFeltSvg = (() => {
+    const parts = [];
+    const cellW = 14.2, cellH = 18.2, gap = 1.25, sx = 22, sy = 10;
+    const colorOf = (n) => (n === 0 ? '#15803d' : RULETA_RED_NUMBERS.includes(n) ? '#b91c1c' : '#101827');
+    parts.push('<rect x="2" y="2" width="236" height="108" rx="10" fill="#0a3220" stroke="rgba(245,196,81,0.6)" stroke-width="1.6"/>');
+    // 0 a la izquierda ocupando las 3 filas
+    const zeroH = cellH * 3 + gap * 2;
+    parts.push(`<rect x="${sx - 13}" y="${sy}" width="11" height="${zeroH}" rx="2" fill="#15803d" stroke="rgba(248,231,181,0.55)" stroke-width="0.7"/>`);
+    parts.push(`<text x="${sx - 7.5}" y="${sy + zeroH / 2}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="6.5" font-weight="800" fill="#fff">0</text>`);
+    for (let r = 0; r < 3; r++) {
+      const rowNums = [];
+      for (let c = 0; c < 12; c++) rowNums.push((3 - r) + c * 3);
+      rowNums.forEach((n, c) => {
+        const x = sx + c * (cellW + gap);
+        const y = sy + r * (cellH + gap);
+        parts.push(`<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${cellW}" height="${cellH}" rx="1.4" fill="${colorOf(n)}" stroke="rgba(248,231,181,0.45)" stroke-width="0.6"/>`);
+        parts.push(`<text x="${(x + cellW / 2).toFixed(2)}" y="${(y + cellH / 2 + 0.3).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="6.1" font-weight="800" fill="#fff">${n}</text>`);
+      });
+      const cx = sx + 12 * (cellW + gap) + 1;
+      parts.push(`<rect x="${cx.toFixed(2)}" y="${(sy + r * (cellH + gap)).toFixed(2)}" width="24" height="${cellH}" rx="1.4" fill="#0c3b26" stroke="rgba(245,196,81,0.35)" stroke-width="0.6"/>`);
+      parts.push(`<text x="${(cx + 12).toFixed(2)}" y="${(sy + r * (cellH + gap) + cellH / 2 + 0.3).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="4.7" font-weight="800" fill="#f8e7b5">2:1</text>`);
+    }
+    const gridW = 12 * cellW + 11 * gap;
+    const dy = sy + 3 * (cellH + gap) + 1.5;
+    const dw = (gridW - 2 * 2) / 3;
+    ['1ª 12', '2ª 12', '3ª 12'].forEach((label, i) => {
+      const x = sx + i * (dw + 2);
+      parts.push(`<rect x="${x.toFixed(2)}" y="${dy.toFixed(2)}" width="${dw.toFixed(2)}" height="12" rx="1.4" fill="#0c3b26" stroke="rgba(245,196,81,0.35)" stroke-width="0.6"/>`);
+      parts.push(`<text x="${(x + dw / 2).toFixed(2)}" y="${(dy + 6.3).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="4.9" font-weight="800" fill="#f8e7b5">${label}</text>`);
+    });
+    const oy = dy + 14.5;
+    const outside = [['1-18', '#0c3b26'], ['PAR', '#0c3b26'], ['ROJO', '#b91c1c'], ['NEGRO', '#101827'], ['IMPAR', '#0c3b26'], ['19-36', '#0c3b26']];
+    const ow = (gridW - 5 * 1.6) / 6;
+    outside.forEach(([label, bg], i) => {
+      const x = sx + i * (ow + 1.6);
+      parts.push(`<rect x="${x.toFixed(2)}" y="${oy.toFixed(2)}" width="${ow.toFixed(2)}" height="13" rx="1.4" fill="${bg}" stroke="rgba(248,231,181,0.4)" stroke-width="0.6"/>`);
+      parts.push(`<text x="${(x + ow / 2).toFixed(2)}" y="${(oy + 7).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="4.4" font-weight="800" fill="#fff">${label}</text>`);
+    });
+    return `<svg viewBox="0 0 240 112" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
+  })();
+
+  const miniTrackSvg = (() => {
+    const startIdx = RULETA_WHEEL_ORDER.indexOf(10);
+    const seq = RULETA_WHEEL_ORDER.slice(startIdx).concat(RULETA_WHEEL_ORDER.slice(0, startIdx));
+    const W = 240, H = 96, cy = 48, band = 15, half = band / 2;
+    const R = 30, left = 24, right = 216, L = (right - left) - 2 * R;
+    const arc = Math.PI * R, P = 2 * L + 2 * arc, step = P / seq.length;
+    const pt = (s, off) => {
+      s = ((s % P) + P) % P;
+      const rr = R + off;
+      if (s < L) return [left + R + s, cy - R - off];
+      if (s < L + arc) {
+        const a = -Math.PI / 2 + ((s - L) / arc) * Math.PI;
+        return [right - R + rr * Math.cos(a), cy + rr * Math.sin(a)];
+      }
+      if (s < 2 * L + arc) return [right - R - (s - L - arc), cy + R + off];
+      const a2 = Math.PI / 2 + ((s - 2 * L - arc) / arc) * Math.PI;
+      return [left + R + rr * Math.cos(a2), cy + rr * Math.sin(a2)];
+    };
+    const stadium = (off) => {
+      const pts = [];
+      for (let i = 0; i < 120; i++) { const p = pt((i / 120) * P, off); pts.push(`${i ? 'L' : 'M'}${p[0].toFixed(2)} ${p[1].toFixed(2)}`); }
+      return pts.join(' ') + ' Z';
+    };
+    const parts = [];
+    parts.push(`<path d="${stadium(half + 2.5)}" fill="rgba(3,18,11,0.6)" stroke="rgba(245,196,81,0.6)" stroke-width="1.3"/>`);
+    parts.push(`<path d="${stadium(-half - 2.5)}" fill="rgba(6,30,20,0.7)" stroke="rgba(245,196,81,0.28)" stroke-width="0.8"/>`);
+    for (let i = 0; i < seq.length; i++) {
+      const n = seq[i];
+      const s0 = i * step, s1 = (i + 1) * step, mid = (i + 0.5) * step;
+      const outer = [], inner = [];
+      for (let k = 0; k <= 5; k++) { const p = pt(s0 + (s1 - s0) * k / 5, half); outer.push(p); }
+      for (let k = 5; k >= 0; k--) { const p = pt(s0 + (s1 - s0) * k / 5, -half); inner.push(p); }
+      const d = outer.concat(inner).map((p, k) => `${k ? 'L' : 'M'}${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(' ') + ' Z';
+      const fill = n === 0 ? '#15803d' : RULETA_RED_NUMBERS.includes(n) ? '#b91c1c' : '#101827';
+      parts.push(`<path d="${d}" fill="${fill}" stroke="rgba(248,231,181,0.55)" stroke-width="0.45"/>`);
+      const c = pt(mid, 0);
+      parts.push(`<text x="${c[0].toFixed(2)}" y="${(c[1] + 0.2).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="4.2" font-weight="800" fill="#fff">${n}</text>`);
+    }
+    const cx = W / 2, zw = 64, zh = 20, zx = cx - zw / 2, zy = cy - zh / 2;
+    parts.push(`<rect x="${zx}" y="${zy}" width="${zw}" height="${zh}" rx="5" fill="rgba(5,28,18,0.95)" stroke="rgba(248,231,181,0.85)" stroke-width="1.1"/>`);
+    parts.push(`<line x1="${zx + zw / 3}" y1="${zy}" x2="${zx + zw / 3}" y2="${zy + zh}" stroke="rgba(248,231,181,0.6)" stroke-width="0.8"/>`);
+    parts.push(`<line x1="${zx + (2 * zw) / 3}" y1="${zy}" x2="${zx + (2 * zw) / 3}" y2="${zy + zh}" stroke="rgba(248,231,181,0.6)" stroke-width="0.8"/>`);
+    [['TIER', 1 / 6], ['ORPH', 0.5], ['VOIS', 5 / 6]].forEach(([label, f]) => {
+      parts.push(`<text x="${(zx + zw * f).toFixed(2)}" y="${(cy + 0.2).toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="Segoe UI,sans-serif" font-size="4.4" font-weight="800" fill="#f8e7b5">${label}</text>`);
+    });
+    return `<svg viewBox="0 0 240 96" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
+  })();
+
   const body = `
   <section class="rlt-console" id="rlt-stage">
     <div class="rlt-sr-only">Juego propio. Este SÍ usa tu saldo real de la demo. Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</div>
     <div class="rlt-console-top">
       <div class="rlt-side-left">
+        <div class="rlt-game-title">
+          <img src="/public/own-covers/ruleta-title.webp" alt="Ruleta" width="1376" height="768" decoding="async" />
+        </div>
         <div class="rlt-readout">
           <span class="own-result-label">${icon('trophy')} Último resultado</span>
           <div class="rlt-result-ball" id="rlt-result-ball" data-color="none" aria-live="polite">—</div>
@@ -3742,24 +4283,43 @@ function pageRuleta(user) {
         </div>
       </div>
 
-      <div class="rlt-wheel-wrap" aria-hidden="true">
-        <span class="rlt-wheel-pointer"></span>
-        <div class="rlt-wheel-orbit" id="rlt-wheel-orbit"><span class="rlt-ball" id="rlt-ball"></span></div>
-        <svg id="rlt-wheel" class="rlt-wheel" viewBox="0 0 440 440" role="img" aria-label="Rueda de la ruleta europea"></svg>
-        <span class="rlt-wheel-hub">${icon('roulette')}</span>
+      <div class="rlt-wheel-wrap" id="rlt-wheel-wrap">
+        <span class="rlt-wheel-shadow" aria-hidden="true"></span>
+        <span class="rlt-wheel-pointer" aria-hidden="true"></span>
+        <canvas id="rlt-wheel-v2" class="rlt-wheel-v2" role="img" aria-label="Rueda de la ruleta europea 3D"></canvas>
+        <div class="rlt-wheel-idle" id="rlt-wheel-idle" aria-hidden="true">
+          <div class="rlt-wheel-orbit" id="rlt-wheel-orbit"><span class="rlt-ball" id="rlt-ball"></span></div>
+          <div class="rlt-wheel-rotor" id="rlt-wheel-rotor"><svg id="rlt-wheel" class="rlt-wheel" viewBox="0 0 440 440" role="img" aria-label="Rueda de la ruleta europea"></svg></div>
+        </div>
+        <svg class="rlt-wheel-deflectors" id="rlt-wheel-deflectors" viewBox="0 0 440 440" aria-hidden="true"></svg>
+        <span class="rlt-wheel-hub" aria-hidden="true">${icon('roulette')}</span>
+        <button type="button" class="rlt-sound-btn" id="rlt-sound-btn" aria-label="Silenciar sonidos" aria-pressed="true" title="Sonido activado · clic para silenciar">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9.2v5.6h3.7l4.6 3.7V5.5L7.7 9.2H4z" fill="currentColor"/>
+            <path class="rlt-snd-wave" d="M15.4 8.7c1.2 1 1.2 5.6 0 6.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            <path class="rlt-snd-wave" d="M18.1 6.2c2.5 2.2 2.5 9.4 0 11.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            <path class="rlt-snd-slash" d="M5 5l14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
 
-      <aside class="rlt-history-box" aria-label="Historial de últimos números">
-        <div class="rlt-history-head"><span>Historial</span><span class="muted small" id="rlt-history-count">0 de 10</span></div>
-        <div class="rlt-recent" id="rlt-recent"><span class="muted small">Sin giros.</span></div>
-      </aside>
+      <div class="rlt-top-right">
+        <aside class="rlt-history-box" aria-label="Historial de últimos números">
+          <div class="rlt-history-head"><span>Historial</span><span class="muted small" id="rlt-history-count">0 de 10</span></div>
+          <div class="rlt-recent" id="rlt-recent"><span class="muted small">Sin giros.</span></div>
+        </aside>
+        <div class="rlt-view-thumbs" role="group" aria-label="Cambiar vista de la mesa">
+          <button type="button" class="rlt-view-thumb rlt-thumb-track" id="rlt-thumb-track" data-view="track" aria-label="Ver pista" title="Ver pista">
+            ${miniTrackSvg}<span class="rlt-thumb-cap">Ver pista</span>
+          </button>
+          <button type="button" class="rlt-view-thumb rlt-thumb-felt" id="rlt-thumb-felt" data-view="felt" aria-label="Ver paño" title="Ver paño">
+            ${miniFeltSvg}<span class="rlt-thumb-cap">Ver paño</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="rlt-view-bar">
-      <div class="rlt-view-toggle" role="group" aria-label="Vista de la mesa">
-        <button type="button" class="rlt-view-btn is-active" data-view="felt" aria-pressed="true">Paño</button>
-        <button type="button" class="rlt-view-btn" data-view="track" aria-pressed="false">Pista</button>
-      </div>
       <div class="rlt-coverage" id="rlt-coverage" title="0 de 37 números cubiertos">COBERTURA: 0%</div>
       <div class="rlt-limits-box" title="Límites de la mesa">${limitsLine}</div>
     </div>
@@ -3779,7 +4339,6 @@ function pageRuleta(user) {
                       aria-label="Pleno al 0"><span class="rlt-num-label">0</span><span class="rlt-stack" aria-hidden="true"></span></button>
               <div class="rlt-grid" id="rlt-grid">${gridRows}<div class="rlt-zones-layer" id="rlt-zones-layer" aria-hidden="true"></div></div>
             </div>
-            <div class="rlt-zero-combos" id="rlt-zero-combos" aria-label="Caballos, calles y esquina con el 0"></div>
             <div class="rlt-dozens">${dozensHtml}</div>
             <div class="rlt-outside">${outsideHtml}</div>
             <div class="rlt-racetrack" id="rlt-racetrack" aria-label="Vista pista: números en el orden de la rueda">
@@ -3819,6 +4378,7 @@ function pageRuleta(user) {
       <div class="rlt-total-box">
         <span class="rlt-bar-label">TOTAL APOSTADO</span>
         <strong id="rlt-total-bet" class="num rlt-bar-value">$0,00</strong>
+        <span class="rlt-available" id="rlt-available">Disponible: $0,00</span>
       </div>
     </div>
 
@@ -3868,6 +4428,10 @@ function pageRuleta(user) {
             <ul class="rlt-calls-active" id="rlt-calls-active">
               <li class="muted small own-history-empty">Todavía no agregaste jugadas anunciadas.</li>
             </ul>
+          </div>
+          <div class="rlt-zero-combos-wrap">
+            <div class="filter-label">Combinaciones con 0</div>
+            <div class="rlt-zero-combos" id="rlt-zero-combos" aria-label="Caballos, calles y esquina con el 0"></div>
           </div>
         </div>
       </div>
@@ -3938,6 +4502,16 @@ function pageRuleta(user) {
       </section>
     </div>
   </details>
+
+  <div class="rlt-rotate-overlay" id="rlt-rotate-overlay" role="dialog" aria-modal="true" aria-labelledby="rlt-rotate-title" hidden>
+    <div class="rlt-rotate-card">
+      <div class="rlt-rotate-phone" aria-hidden="true"></div>
+      <strong id="rlt-rotate-title">Girá tu teléfono para jugar</strong>
+      <p>La ruleta se ve mejor en horizontal</p>
+      <button type="button" class="rlt-rotate-skip" id="rlt-rotate-skip">Seguir en vertical igual</button>
+    </div>
+  </div>
+<script src="/public/ruleta-v2-wheel.js"></script>
 <script>
 (function () {
   document.body.classList.add('rlt-page');
@@ -3951,10 +4525,12 @@ function pageRuleta(user) {
   var RTP_LABEL = '${rtpPct}';
   var RTP_PARTAGE_LABEL = '${rtpPartagePct}';
   var STEP = 360 / WHEEL_ORDER.length;
-  var SPIN_MS = 2600;
+  var SPIN_MS = 3000;
   var QUICK_SPIN_MS = 800;
 
   var board = document.getElementById('rlt-board');
+  var feltWrapEl = document.querySelector('.rlt-felt-wrap');
+  var viewEnterTimer = null;
   var form = document.getElementById('rlt-form');
   var spinBtn = document.getElementById('rlt-spin');
   var clearBtn = document.getElementById('rlt-clear');
@@ -3973,7 +4549,7 @@ function pageRuleta(user) {
   var coldEl = document.getElementById('rlt-cold');
   var confettiEl = document.getElementById('rlt-confetti');
   var coverageEl = document.getElementById('rlt-coverage');
-  var viewBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-view-btn'));
+  var viewBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-view-thumb'));
   var trackOval = document.getElementById('rlt-racetrack-oval');
   var trackCallBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-track-call'));
   var errorEl = document.getElementById('rlt-error');
@@ -3981,11 +4557,85 @@ function pageRuleta(user) {
   var resultBall = document.getElementById('rlt-result-ball');
   var breakdownEl = document.getElementById('rlt-result-breakdown');
   var totalBetEl = document.getElementById('rlt-total-bet');
+  var availableEl = document.getElementById('rlt-available');
   var lastWinEl = document.getElementById('rlt-last-win');
   var historyEl = document.getElementById('rlt-history');
   var historyCount = document.getElementById('rlt-history-count');
   var wheelEl = document.getElementById('rlt-wheel');
+  var rotorEl = document.getElementById('rlt-wheel-rotor');
   var orbitEl = document.getElementById('rlt-wheel-orbit');
+  var ballEl = document.getElementById('rlt-ball');
+  var idleEl = document.getElementById('rlt-wheel-idle');
+  var bounceTimer = null;
+  var bounceEndTimer = null;
+
+  /* ---------- Rueda v2 (WebGL2 + WebAudio) con respaldo SVG ---------- */
+  var wheelWrapEl = document.getElementById('rlt-wheel-wrap');
+  var wheelV2Canvas = document.getElementById('rlt-wheel-v2');
+  var soundBtn = document.getElementById('rlt-sound-btn');
+  var wheelV2 = null;
+  if (window.RuletaV2Wheel && wheelV2Canvas) {
+    try { wheelV2 = window.RuletaV2Wheel.create(wheelV2Canvas, { background: false }); } catch (e) { wheelV2 = null; }
+  }
+  if (wheelV2) {
+    if (wheelWrapEl) wheelWrapEl.classList.add('is-v2');
+    document.body.classList.add('rlt-wheel-v2-on');
+    wheelV2Canvas.setAttribute('data-wheel-v2', 'ok');
+    window.__rltWheelV2 = wheelV2;
+  } else if (wheelV2Canvas) {
+    wheelV2Canvas.style.display = 'none';
+    document.body.classList.add('rlt-wheel-fallback');
+  }
+
+  function refreshSoundBtn() {
+    if (!soundBtn || !wheelV2) return;
+    var muted = wheelV2.isMuted();
+    soundBtn.classList.toggle('is-muted', muted);
+    soundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
+    soundBtn.setAttribute('aria-label', muted ? 'Activar sonidos' : 'Silenciar sonidos');
+    soundBtn.title = muted ? 'Sonido silenciado · clic para activar' : 'Sonido activado · clic para silenciar';
+  }
+  if (soundBtn && wheelV2) {
+    soundBtn.addEventListener('click', function () {
+      wheelV2.toggleMuted();
+      if (!wheelV2.isMuted()) wheelV2.uiClick(0.8);
+      refreshSoundBtn();
+    });
+    refreshSoundBtn();
+  }
+
+  /* ---------- Overlay móvil táctil en vertical: "Girá tu teléfono" ---------- */
+  var rotateOverlay = document.getElementById('rlt-rotate-overlay');
+  var rotateSkip = document.getElementById('rlt-rotate-skip');
+  var rotateDismissed = false;
+  try { rotateDismissed = window.sessionStorage.getItem('fapex.rlt.rotateDismissed') === '1'; } catch (e) {}
+  var coarseMq = window.matchMedia ? window.matchMedia('(pointer: coarse)') : null;
+  var portraitMq = window.matchMedia ? window.matchMedia('(orientation: portrait)') : null;
+  function isTouchLike() { return (coarseMq && coarseMq.matches) || (navigator.maxTouchPoints || 0) > 0; }
+  function syncRotateOverlay() {
+    if (!rotateOverlay) return;
+    var portrait = portraitMq ? portraitMq.matches : (window.innerHeight > window.innerWidth);
+    var narrow = window.innerWidth <= 900;
+    var show = !rotateDismissed && isTouchLike() && portrait && narrow;
+    rotateOverlay.hidden = !show;
+    document.body.classList.toggle('rlt-rotate-blocked', show);
+    if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+  }
+  if (rotateSkip) {
+    rotateSkip.addEventListener('click', function () {
+      rotateDismissed = true;
+      try { window.sessionStorage.setItem('fapex.rlt.rotateDismissed', '1'); } catch (e) {}
+      syncRotateOverlay();
+    });
+  }
+  window.addEventListener('resize', syncRotateOverlay);
+  window.addEventListener('orientationchange', function () {
+    setTimeout(syncRotateOverlay, 60);
+    setTimeout(syncRotateOverlay, 260);
+  });
+  if (coarseMq && coarseMq.addEventListener) coarseMq.addEventListener('change', syncRotateOverlay);
+  if (portraitMq && portraitMq.addEventListener) portraitMq.addEventListener('change', syncRotateOverlay);
+  syncRotateOverlay();
   var chipEls = Array.prototype.slice.call(document.querySelectorAll('.rlt-chip-btn'));
   var callBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-call-btn'));
   var callDescEl = document.getElementById('rlt-call-desc');
@@ -4009,6 +4659,13 @@ function pageRuleta(user) {
   var recentSpins = [];
   var wheelRotation = 0;
   var ballRotation = 0;
+  var wheelAngle = 0;
+  var ballAngle = 0;
+  var idleSpeed = 12; // grados/segundo en reposo
+  var spinState = null;
+  var spinResolveFn = null;
+  var wheelLoopStarted = false;
+  var lastLoopTs = null;
   var quickSpin = false;
   var laPartage = false;
   var tableView = 'felt';
@@ -4126,6 +4783,26 @@ function pageRuleta(user) {
         balanceEls[i].dataset.balanceCents = String(cents);
       }
     }
+    updateAvailable();
+  }
+
+  function updateAvailable() {
+    if (!availableEl) return;
+    var free = isFinite(balanceCents) ? balanceCents - totalBetCents() : 0;
+    availableEl.textContent = 'Disponible: ' + money(Math.max(0, free));
+  }
+
+  function checkFunds(costCents, baseTotalCents) {
+    if (!isFinite(balanceCents)) return true;
+    var base = baseTotalCents === undefined ? totalBetCents() : baseTotalCents;
+    var free = balanceCents - base;
+    if (costCents > free) {
+      var shownFree = Math.max(0, free);
+      var moneyText = function (c) { return money(c).replace(/\u00a0/g, ' '); };
+      showError('Saldo insuficiente: te quedan ' + moneyText(shownFree) + ' libres y esa ficha cuesta ' + moneyText(costCents) + '.');
+      return false;
+    }
+    return true;
   }
 
   function showError(message) {
@@ -4186,6 +4863,39 @@ function pageRuleta(user) {
     return g;
   }
 
+  function buildDeflectors() {
+    var el = document.getElementById('rlt-wheel-deflectors');
+    if (!el) return;
+    while (el.firstChild) el.removeChild(el.firstChild);
+    var defs = svgEl('defs', {});
+    defs.appendChild(svgGradient('rltDiamond', 'linearGradient', { x1: '0%', y1: '0%', x2: '100%', y2: '100%' }, [
+      ['0%', '#fff8d6'], ['28%', '#ffd75e'], ['58%', '#b7841a'], ['100%', '#ffe89a']
+    ]));
+    el.appendChild(defs);
+    for (var i = 0; i < 8; i++) {
+      var angle = i * 45;
+      var p = polar(220, 220, 210, angle);
+      // sombra chica asentada sobre el aro de madera
+      el.appendChild(svgEl('path', {
+        class: 'rlt-deflector-shadow',
+        d: 'M 0 -7.2 L 4.6 0 L 0 7.2 L -4.6 0 Z',
+        fill: 'rgba(0,0,0,0.55)',
+        transform: 'translate(' + p[0].toFixed(2) + ' ' + p[1].toFixed(2) + ') rotate(' + angle.toFixed(2) + ') translate(1.1 1.5)'
+      }));
+      // diamante dorado incrustado en el aro exterior, orientado radialmente
+      el.appendChild(svgEl('path', {
+        class: 'rlt-deflector',
+        'data-deflector': String(i),
+        d: 'M 0 -7.2 L 4.6 0 L 0 7.2 L -4.6 0 Z',
+        fill: 'url(#rltDiamond)',
+        stroke: '#3a270b',
+        'stroke-width': 1.3,
+        'paint-order': 'stroke',
+        transform: 'translate(' + p[0].toFixed(2) + ' ' + p[1].toFixed(2) + ') rotate(' + angle.toFixed(2) + ')'
+      }));
+    }
+  }
+
   function buildWheel() {
     if (!wheelEl) return;
     while (wheelEl.firstChild) wheelEl.removeChild(wheelEl.firstChild);
@@ -4195,6 +4905,9 @@ function pageRuleta(user) {
     ]));
     defs.appendChild(svgGradient('rltWell', 'radialGradient', { cx: '50%', cy: '42%', r: '62%' }, [
       ['0%', '#2a1810'], ['55%', '#120b08'], ['100%', '#050302']
+    ]));
+    defs.appendChild(svgGradient('rltWood', 'radialGradient', { cx: '36%', cy: '28%', r: '82%' }, [
+      ['0%', '#6b3f20'], ['35%', '#4a2a15'], ['68%', '#2b170d'], ['100%', '#1a0d07']
     ]));
     defs.appendChild(svgGradient('rltHub', 'radialGradient', { cx: '38%', cy: '30%', r: '75%' }, [
       ['0%', '#fff0b8'], ['35%', '#d8a843'], ['70%', '#7a5217'], ['100%', '#2b1a06']
@@ -4207,12 +4920,12 @@ function pageRuleta(user) {
     ]));
     wheelEl.appendChild(defs);
 
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 216, fill: 'url(#rltRim)', stroke: '#3a270b', 'stroke-width': 1.5 }));
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 210, fill: 'url(#rltWell)', stroke: 'rgba(0,0,0,0.75)', 'stroke-width': 2 }));
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 203, fill: 'none', stroke: 'url(#rltRim)', 'stroke-width': 4 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 218, fill: 'url(#rltRim)', stroke: '#3a270b', 'stroke-width': 1.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 213.5, fill: 'url(#rltWood)', stroke: 'rgba(0,0,0,0.78)', 'stroke-width': 2 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 203, fill: 'none', stroke: 'url(#rltRim)', 'stroke-width': 3.5 }));
     wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 199, fill: 'none', stroke: 'rgba(245,196,81,0.35)', 'stroke-width': 1 }));
     for (var s = 0; s < 72; s++) {
-      var sp = polar(220, 220, 208.5, s * 5);
+      var sp = polar(220, 220, 214.2, s * 5);
       wheelEl.appendChild(svgEl('circle', {
         cx: sp[0].toFixed(2), cy: sp[1].toFixed(2), r: 1.5,
         fill: s % 2 === 0 ? '#ffe7a3' : '#8a6424',
@@ -4270,8 +4983,40 @@ function pageRuleta(user) {
   function applyRotations(w, b) {
     wheelRotation = w;
     ballRotation = b;
-    if (wheelEl) wheelEl.style.transform = 'rotate(' + w.toFixed(3) + 'deg)';
-    if (orbitEl) orbitEl.style.transform = 'rotate(' + b.toFixed(3) + 'deg)';
+    wheelAngle = w;
+    ballAngle = b;
+    if (rotorEl) rotorEl.style.transform = 'translateZ(0) rotate(' + w.toFixed(2) + 'deg)';
+    else if (wheelEl) wheelEl.style.transform = 'translateZ(0) rotate(' + w.toFixed(2) + 'deg)';
+    if (orbitEl) orbitEl.style.transform = 'translateZ(0) rotate(' + b.toFixed(2) + 'deg)';
+  }
+
+  // Único loop rAF: en reposo ambos giran juntos (misma velocidad);
+  // durante el giro la rueda acelera/frena y la pelota gira al revés.
+  // Al terminar NO se resetea nada: el mismo ángulo sigue sumando reposo.
+  function startWheelLoop() {
+    if (wheelLoopStarted) return;
+    wheelLoopStarted = true;
+    lastLoopTs = performance.now();
+    function loop(now) {
+      var dt = Math.min(0.05, Math.max(0, (now - lastLoopTs) / 1000));
+      lastLoopTs = now;
+      if (spinState) {
+        var u = Math.min(1, Math.max(0, (now - spinState.startTs) / spinState.totalMs));
+        var f = spinProfile(u, spinState.rampFrac, spinState.cruiseEndFrac);
+        applyRotations(spinState.fromW + spinState.distW * f, spinState.fromB + spinState.distB * f);
+        if (u >= 1) {
+          applyRotations(spinState.fromW + spinState.distW, spinState.fromB + spinState.distB);
+          var done = spinResolveFn;
+          spinState = null;
+          spinResolveFn = null;
+          if (done) done();
+        }
+      } else if (!document.hidden) {
+        applyRotations(wheelAngle + idleSpeed * dt, ballAngle + idleSpeed * dt);
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
   }
 
   // Hermite cúbico: arranca en p0 con velocidad v0 y frena en p1 con velocidad 0.
@@ -4284,94 +5029,94 @@ function pageRuleta(user) {
     return h00 * p0 + h10 * duration * v0 + h01 * p1;
   }
 
-  function startSpinAnimation() {
-    var phase = 'spin';
-    var startTs = null;
-    var lastTs = null;
-    var rafId = null;
-    var resolveDone;
-    var done = new Promise(function (resolve) { resolveDone = resolve; });
-    var spinMs = quickSpin ? QUICK_SPIN_MS : SPIN_MS;
-    var minSettleMs = quickSpin ? 220 : 700;
-    // La pelotita gira antihoraria (6-9 vueltas) y la rueda horaria (2-4).
-    // Las velocidades (grados/segundo) se eligen acordes para empalmar sin
-    // saltos con el frenado.
-    var spinSeconds = spinMs / 1000;
-    var wheelSpeed = ((2 + Math.random() * 1.2) * 360 * 3) / spinSeconds;
-    var ballSpeed = -((6 + Math.random() * 1.5) * 360 * 3) / spinSeconds;
-    var ballRestDeg = Math.random() * 360;
-    var settle = null;
+  function clearBallBounce() {
+    if (bounceTimer) { clearTimeout(bounceTimer); bounceTimer = null; }
+    if (bounceEndTimer) { clearTimeout(bounceEndTimer); bounceEndTimer = null; }
+    if (ballEl) ballEl.classList.remove('is-bounce');
+  }
 
-    function frame(ts) {
-      if (phase === 'cancelled' || phase === 'done') return;
-      if (phase === 'spin') {
-        if (startTs === null) { startTs = ts; lastTs = ts; }
-        var dt = Math.max(0, (ts - lastTs) / 1000);
-        lastTs = ts;
-        applyRotations(wheelRotation + wheelSpeed * dt, ballRotation + ballSpeed * dt);
-        rafId = requestAnimationFrame(frame);
-        return;
-      }
-      if (phase === 'settle') {
-        var u = Math.min(1, Math.max(0, (ts - settle.startTs) / 1000 / settle.duration));
-        if (u < 1) {
-          var w = hermiteRotation(settle.wheelFrom, wheelSpeed, settle.wheelTo, settle.duration, u);
-          var b = hermiteRotation(settle.ballFrom, ballSpeed, settle.ballTo, settle.duration, u);
-          applyRotations(w, b);
-          rafId = requestAnimationFrame(frame);
-        } else {
-          applyRotations(settle.wheelTo, settle.ballTo);
-          phase = 'done';
-          resolveDone();
-        }
-      }
+  function scheduleBallBounce(delayMs) {
+    clearBallBounce();
+    if (!ballEl) return;
+    bounceTimer = setTimeout(function () {
+      bounceTimer = null;
+      ballEl.classList.add('is-bounce');
+      bounceEndTimer = setTimeout(function () {
+        bounceEndTimer = null;
+        ballEl.classList.remove('is-bounce');
+      }, 360);
+    }, Math.max(0, delayMs));
+  }
+
+  // Perfil de giro suave: rampa de aceleración (ease-in) + desaceleración larga.
+  // La velocidad angular es continua (0 al inicio, 0 al final) y el área normalizada
+  // se usa para recorrer exactamente el desplazamiento objetivo (vueltas + resto).
+  // Perfil de velocidad suave por tramos:
+  // 1) aceleración smoothstep (0 -> Vmax), 2) velocidad crucero constante,
+  // 3) frenado coseno/cuadrático largo (Vmax -> 0).
+  // La velocidad y su derivada son continuas en los empalmes y en los extremos.
+  function spinProfile(u, rampFrac, cruiseEndFrac) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    var cruiseFrac = Math.max(0, cruiseEndFrac - rampFrac);
+    var decelFrac = Math.max(0.001, 1 - cruiseEndFrac);
+    var areaTotal = 0.5 * rampFrac + cruiseFrac + 0.5 * decelFrac;
+    if (u < rampFrac) {
+      var x = u / rampFrac;
+      // integral de 3x^2 - 2x^3 (smoothstep) = x^3 - x^4/2
+      return (rampFrac * (x * x * x - 0.5 * x * x * x * x)) / areaTotal;
     }
-    rafId = requestAnimationFrame(frame);
+    if (u < cruiseEndFrac) {
+      return (0.5 * rampFrac + (u - rampFrac)) / areaTotal;
+    }
+    var xd = (u - cruiseEndFrac) / decelFrac;
+    var decelPart = 0.5 * xd + Math.sin(Math.PI * xd) / (2 * Math.PI);
+    return (0.5 * rampFrac + cruiseFrac + decelFrac * decelPart) / areaTotal;
+  }
 
-    return {
-      done: done,
-      cancel: function () {
-        if (phase === 'done' || phase === 'cancelled') return;
-        phase = 'cancelled';
-        if (rafId !== null) cancelAnimationFrame(rafId);
-        resolveDone();
-      },
-      settleTo: function (number) {
-        if (phase !== 'spin') return;
-        var idx = WHEEL_ORDER.indexOf(number);
-        if (idx < 0) idx = 0;
-        var elapsedMs = startTs === null ? 0 : Math.max(0, performance.now() - startTs);
-        var durationMs = Math.max(minSettleMs, spinMs - elapsedMs);
-        var duration = durationMs / 1000;
-        var curWheel = wheelRotation;
-        var curBall = ballRotation;
-        // Ángulos en sentido horario desde las 12. El casillero idx se dibuja
-        // centrado en idx * STEP; la órbita ubica la pelotita en ballRotation.
-        // Pelotita: sigue antihoraria hasta ballRestDeg (mod 360).
-        var ballDelta = -((((curBall - ballRestDeg) % 360) + 360) % 360);
-        var ballMin = Math.abs(ballSpeed) * duration / 3;
-        var ballExtraTurns = Math.max(0, Math.ceil((ballMin - Math.abs(ballDelta)) / 360));
-        var targetBall = curBall + ballDelta - ballExtraTurns * 360;
-        // Rueda: el casillero ganador queda centrado bajo la pelotita:
-        //   idx * STEP + wheelRotation ≡ ballRestDeg (mod 360)
-        var targetWheelMod = (((ballRestDeg - idx * STEP) % 360) + 360) % 360;
-        var curWheelMod = ((curWheel % 360) + 360) % 360;
-        var wheelDelta = (((targetWheelMod - curWheelMod) % 360) + 360) % 360;
-        var wheelMin = Math.abs(wheelSpeed) * duration / 3;
-        var wheelExtraTurns = Math.max(0, Math.ceil((wheelMin - wheelDelta) / 360));
-        var targetWheel = curWheel + wheelDelta + wheelExtraTurns * 360;
+  function animateSpin(number) {
+    /* Rueda v2: resuelve cuando la pelota queda quieta en el casillero ganador
+       (ahí recién el juego revela número, marcador, historial y premio). */
+    if (wheelV2) return wheelV2.spinTo(number, { quick: quickSpin });
+    var idx = WHEEL_ORDER.indexOf(number);
+    if (idx < 0) idx = 0;
+    var quick = quickSpin;
+    var totalMs = quick ? 2150 : 6500;
+    var rampMs = quick ? 700 : 1250;
+    var cruiseMs = quick ? 300 : 850;
+    var rampFrac = rampMs / totalMs;
+    var cruiseEndFrac = (rampMs + cruiseMs) / totalMs;
+    var ballRestDeg = Math.random() * 360;
+    var fromW = wheelAngle;
+    var fromB = ballAngle;
 
-        settle = {
-          startTs: performance.now(),
-          duration: duration,
-          wheelFrom: curWheel,
-          wheelTo: targetWheel,
-          ballFrom: curBall,
-          ballTo: targetBall
-        };
-        phase = 'settle';
-      }
-    };
+    // Rueda: normal 3–4 vueltas; rápido 1–2 vueltas.
+    var targetWheelMod = (((ballRestDeg - idx * STEP) % 360) + 360) % 360;
+    var currentWheelMod = ((fromW % 360) + 360) % 360;
+    var deltaCW = (((targetWheelMod - currentWheelMod) % 360) + 360) % 360;
+    var wheelExtra = quick ? 1 : 3;
+    var distW = deltaCW + 360 * wheelExtra;
+
+    // Pelotita: antihoraria, normal 6–7 vueltas; rápido 3–4.
+    var deltaToRest = (((fromB - ballRestDeg) % 360) + 360) % 360;
+    var ballExtra = quick ? 3 : 6;
+    var distB = -(deltaToRest + 360 * ballExtra);
+
+    clearBallBounce();
+    scheduleBallBounce(Math.max(0, totalMs - 340));
+    return new Promise(function (resolve) {
+      spinState = {
+        startTs: performance.now(),
+        totalMs: totalMs,
+        rampFrac: rampFrac,
+        cruiseEndFrac: cruiseEndFrac,
+        fromW: fromW,
+        fromB: fromB,
+        distW: distW,
+        distB: distB
+      };
+      spinResolveFn = resolve;
+    });
   }
 
   /* ---------- Jugadas anunciadas (call bets) ---------- */
@@ -4726,11 +5471,38 @@ function pageRuleta(user) {
         'data-track-dot': String(n),
         opacity: '0'
       }));
+      var wp = pointAt(mid, -half * 0.72);
+      svg.appendChild(svgEl('circle', {
+        class: 'rlt-track-win-chip',
+        'data-track-win': String(n),
+        cx: wp[0].toFixed(2),
+        cy: wp[1].toFixed(2),
+        r: Math.max(4.5, band * 0.16).toFixed(2),
+        opacity: lastShownNumber === n ? '1' : '0'
+      }));
     }
   }
 
-  function setTableView(view) {
-    tableView = view === 'track' ? 'track' : 'felt';
+  function playViewEnter() {
+    if (!feltWrapEl) return;
+    if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
+    feltWrapEl.classList.remove('rlt-view-enter');
+    void feltWrapEl.offsetWidth;
+    feltWrapEl.classList.add('rlt-view-enter');
+    var finish = function () {
+      if (!feltWrapEl) return;
+      feltWrapEl.classList.remove('rlt-view-enter');
+      if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
+      if (tableView === 'felt') layoutZones();
+    };
+    feltWrapEl.addEventListener('animationend', finish, { once: true });
+    viewEnterTimer = setTimeout(finish, 550);
+  }
+
+  function setTableView(view, animate) {
+    var next = view === 'track' ? 'track' : 'felt';
+    var changed = next !== tableView;
+    tableView = next;
     document.body.classList.toggle('rlt-track-mode', tableView === 'track');
     viewBtns.forEach(function (b) {
       var active = b.getAttribute('data-view') === tableView;
@@ -4740,9 +5512,12 @@ function pageRuleta(user) {
     if (tableView === 'track') {
       buildRacetrack();
       renderBets();
+      if (lastShownNumber !== null) highlightBoardNumber(lastShownNumber);
     } else {
       setTimeout(layoutZones, 40);
     }
+    if (changed && animate === true) playViewEnter();
+    if (wheelV2) setTimeout(function () { try { wheelV2.resize(); } catch (e) {} }, 30);
   }
 
   function betCoverage(b) {
@@ -4830,10 +5605,7 @@ function pageRuleta(user) {
       showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
       return;
     }
-    if (isFinite(balanceCents) && totalBetCents() + chipCents > balanceCents) {
-      showError('Saldo insuficiente para esta apuesta.');
-      return;
-    }
+    if (!checkFunds(chipCents)) return;
     bets.push({ type: type, numbers: nums, amountCents: chipCents });
     showError('');
     renderBets();
@@ -4901,10 +5673,7 @@ function pageRuleta(user) {
       return;
     }
     var cost = callChipCount(bet) * bet.amountCents;
-    if (isFinite(balanceCents) && totalBetCents() + cost > balanceCents) {
-      showError('Saldo insuficiente para esta apuesta.');
-      return;
-    }
+    if (!checkFunds(cost)) return;
     bets.push(bet);
     showError('');
     renderBets();
@@ -5018,6 +5787,7 @@ function pageRuleta(user) {
       }
     }
     if (totalBetEl) totalBetEl.textContent = money(totalBetCents());
+    updateAvailable();
     if (clearBtn) clearBtn.disabled = spinning || bets.length === 0;
     if (undoBtn) undoBtn.disabled = spinning || bets.length === 0;
     if (repeatBtn) repeatBtn.disabled = spinning || !lastBet || lastBet.length === 0;
@@ -5040,6 +5810,7 @@ function pageRuleta(user) {
       showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
       return;
     }
+    if (!checkFunds(chipCents)) return;
     var bet = { type: type, amountCents: chipCents };
     var valAttr = cell.dataset.betValue !== undefined ? cell.dataset.betValue : cell.getAttribute('data-bet-value');
     if (valAttr !== null && valAttr !== undefined) bet.value = Number(valAttr);
@@ -5069,10 +5840,7 @@ function pageRuleta(user) {
     var copy = cloneBetList(lastBet);
     var total = 0;
     for (var i = 0; i < copy.length; i++) total += betCostCents(copy[i]);
-    if (isFinite(balanceCents) && total > balanceCents) {
-      showError('Saldo insuficiente para esta apuesta.');
-      return;
-    }
+    if (!checkFunds(total, 0)) return;
     bets = copy; // reemplaza las fichas actuales, no las suma
     showError('');
     renderBets();
@@ -5203,6 +5971,7 @@ function pageRuleta(user) {
 
   function setSpinning(on) {
     spinning = on;
+    document.body.classList.toggle('rlt-spinning', on);
     if (board) board.classList.toggle('is-locked', on);
     if (spinBtn) {
       spinBtn.disabled = on;
@@ -5220,7 +5989,12 @@ function pageRuleta(user) {
     if (partageToggle) partageToggle.disabled = on;
     if (fullBtn) fullBtn.disabled = on;
     if (undoBtn) undoBtn.disabled = on || bets.length === 0;
-    renderBets();
+    if (clearBtn) clearBtn.disabled = on || bets.length === 0;
+    if (repeatBtn) repeatBtn.disabled = on || !lastBet || lastBet.length === 0;
+    if (callsActiveEl) {
+      var removeBtns = callsActiveEl.querySelectorAll('.rlt-call-remove');
+      for (var r = 0; r < removeBtns.length; r++) removeBtns[r].disabled = on;
+    }
   }
 
   function highlightWinningSector(number) {
@@ -5235,9 +6009,24 @@ function pageRuleta(user) {
   function highlightBoardNumber(number) {
     if (!board) return;
     var target = number === null || number === undefined ? null : String(number);
+    var oldMarkers = board.querySelectorAll('.rlt-winner-chip');
+    for (var m = 0; m < oldMarkers.length; m++) oldMarkers[m].remove();
     var cells = board.querySelectorAll('[data-bet-type="straight"]');
     for (var i = 0; i < cells.length; i++) {
       cells[i].classList.toggle('is-winning-number', target !== null && cells[i].dataset.betValue === target);
+    }
+    var trackChips = document.querySelectorAll('.rlt-track-win-chip');
+    for (var t = 0; t < trackChips.length; t++) {
+      trackChips[t].setAttribute('opacity', target !== null && trackChips[t].getAttribute('data-track-win') === target ? '1' : '0');
+    }
+    if (target !== null) {
+      var winCell = board.querySelector('.rlt-cell[data-bet-type="straight"][data-bet-value="' + target + '"]');
+      if (winCell) {
+        var marker = document.createElement('span');
+        marker.className = 'rlt-winner-chip';
+        marker.setAttribute('aria-hidden', 'true');
+        winCell.appendChild(marker);
+      }
     }
   }
 
@@ -5245,7 +6034,7 @@ function pageRuleta(user) {
     if (!confettiEl) return;
     confettiEl.innerHTML = '';
     var colors = ['#f5c451', '#fde68a', '#22c55e', '#f87171', '#ffffff'];
-    for (var i = 0; i < 22; i++) {
+    for (var i = 0; i < 14; i++) {
       var p = document.createElement('span');
       p.className = 'rlt-confetti-piece';
       p.style.setProperty('--cx', (Math.random() * 100).toFixed(1) + '%');
@@ -5323,7 +6112,7 @@ function pageRuleta(user) {
     if (payload.totalWinCents > 0) {
       resultEl.classList.add('is-win');
       resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · ganaste ' + money(payload.totalWinCents) + '.';
-      burstConfetti();
+      setTimeout(burstConfetti, 0);
     } else {
       resultEl.classList.remove('is-win');
       resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · sin premio.';
@@ -5342,7 +6131,6 @@ function pageRuleta(user) {
     var placedBets = cloneBetList(bets);
     setSpinning(true);
     clearResultForSpin();
-    var anim = startSpinAnimation();
     var httpOk = false;
     var payload = null;
     try {
@@ -5358,7 +6146,6 @@ function pageRuleta(user) {
     }
 
     if (!httpOk || !payload || payload.error || typeof payload.number !== 'number') {
-      anim.cancel();
       var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el giro.' };
       var msg = err.code === 'INSUFFICIENT_FUNDS'
         ? 'Saldo insuficiente para esta apuesta.'
@@ -5372,8 +6159,7 @@ function pageRuleta(user) {
 
     // La plata ya se movió en el server. Guardamos la respuesta, pero no
     // pintamos nada hasta que la pelotita termine de frenar en el casillero.
-    anim.settleTo(payload.number);
-    await anim.done;
+    await animateSpin(payload.number);
     // Un frame más para que se pinte la pelotita ya quieta antes de revelar.
     await new Promise(function (resolve) {
       requestAnimationFrame(function () { resolve(); });
@@ -5391,12 +6177,14 @@ function pageRuleta(user) {
       at: new Date().toISOString()
     });
     if (history.length > 10) history.length = 10;
-    renderHistory();
     recentSpins.unshift({ number: payload.number, color: payload.color });
     if (recentSpins.length > 20) recentSpins.length = 20;
-    renderStats();
     bets = [];
     renderBets();
+    setTimeout(function () {
+      renderHistory();
+      renderStats();
+    }, 0);
   }
 
   /* ---------- Eventos ---------- */
@@ -5537,7 +6325,7 @@ function pageRuleta(user) {
 
   viewBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
-      setTableView(btn.getAttribute('data-view'));
+      setTableView(btn.getAttribute('data-view'), true);
     });
   });
 
@@ -5555,6 +6343,9 @@ function pageRuleta(user) {
     });
   }
   document.addEventListener('fullscreenchange', updateFullscreenLabel);
+  document.addEventListener('visibilitychange', function () {
+    document.body.classList.toggle('rlt-tab-hidden', document.hidden);
+  });
 
   var tabBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-tab'));
   var toolPanels = Array.prototype.slice.call(document.querySelectorAll('.rlt-tool-panel'));
@@ -5594,7 +6385,12 @@ function pageRuleta(user) {
     });
   }
 
-  buildWheel();
+  if (!wheelV2) {
+    /* Respaldo: rueda SVG original si WebGL2 no está disponible */
+    buildDeflectors();
+    buildWheel();
+    startWheelLoop();
+  }
   buildRacetrack();
   buildZones();
   setTableView('felt');
@@ -5606,6 +6402,7 @@ function pageRuleta(user) {
   renderStats();
   loadHistory();
   window.addEventListener('resize', function () {
+    if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
     layoutZones();
     if (tableView === 'track') {
       buildRacetrack();
