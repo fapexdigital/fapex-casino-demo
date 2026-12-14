@@ -4177,7 +4177,7 @@ function pageRuleta(user) {
   const cellClass = (n) =>
     n === 0 ? 'is-green' : RULETA_RED_NUMBERS.includes(n) ? 'is-red' : 'is-black';
 
-  const numCell = (n) => `<button type="button" class="rlt-cell rlt-num ${cellClass(n)}"
+  const numCell = (n) => `<button type="button" class="rlt-cell rlt-num ${cellClass(n)}" style="--rlt-n:${n}"
             data-bet-type="straight" data-bet-value="${n}"
             title="Pleno ${n} · paga 35:1 · clic para sumar ficha, clic derecho para quitar"
             aria-label="Pleno al ${n}"><span class="rlt-num-label">${n}</span><span class="rlt-stack" aria-hidden="true"></span></button>`;
@@ -4193,12 +4193,16 @@ function pageRuleta(user) {
     })
     .join('');
 
-  const dozenLabels = ['1ª docena · 1-12', '2ª docena · 13-24', '3ª docena · 25-36'];
+  const dozenLabels = [
+    ['1ª docena · 1-12', '1st 12'],
+    ['2ª docena · 13-24', '2nd 12'],
+    ['3ª docena · 25-36', '3rd 12'],
+  ];
   const dozensHtml = dozenLabels
     .map(
-      (label, i) => `<button type="button" class="rlt-cell rlt-out" data-bet-type="dozen" data-bet-value="${i + 1}"
+      ([label, short], i) => `<button type="button" class="rlt-cell rlt-out" data-bet-type="dozen" data-bet-value="${i + 1}"
             title="Docena ${i + 1} · paga 2:1 · clic para sumar ficha, clic derecho para quitar"
-            aria-label="Docena ${i + 1}, paga 2 a 1"><span class="rlt-num-label">${label} <em>2:1</em></span><span class="rlt-stack" aria-hidden="true"></span></button>`,
+            aria-label="Docena ${i + 1}, paga 2 a 1"><span class="rlt-num-label"><span class="rlt-lbl-full">${label}</span><span class="rlt-lbl-v">${short}</span> <em>2:1</em></span><span class="rlt-stack" aria-hidden="true"></span></button>`,
     )
     .join('');
 
@@ -5591,6 +5595,10 @@ function pageRuleta(user) {
   function layoutZones() {
     if (!gridEl || !zonesLayer) return;
     var gr = gridEl.getBoundingClientRect();
+    /* Grilla vertical nativa (portrait): 3 columnas x 12 filas.
+       En vertical las calles (1-2-3) son filas y su borde exterior es el derecho
+       (lado de las docenas); las líneas (1-6) van en el borde derecho entre dos filas. */
+    var verticalGrid = gr.height > gr.width * 1.2;
     comboButtons.forEach(function (cb) {
       if (cb.fixed) return;
       var rects = [];
@@ -5612,18 +5620,32 @@ function pageRuleta(user) {
         rects.forEach(function (r) { cx += r.left + r.width / 2; cy += r.top + r.height / 2; });
         ax = cx / rects.length;
         ay = cy / rects.length;
-        w = 15;
-        h = 15;
+        w = verticalGrid ? 17 : 15;
+        h = verticalGrid ? 17 : 15;
       } else if (cb.type === 'street') {
-        ax = (left + right) / 2;
-        ay = bottom - 1;
-        w = 24;
-        h = 12;
+        if (verticalGrid) {
+          ax = right - 1;
+          ay = (top + bottom) / 2;
+          w = 13;
+          h = 18;
+        } else {
+          ax = (left + right) / 2;
+          ay = bottom - 1;
+          w = 24;
+          h = 12;
+        }
       } else {
-        ax = (left + right) / 2;
-        ay = bottom - 1;
-        w = 36;
-        h = 12;
+        if (verticalGrid) {
+          ax = right - 1;
+          ay = (top + bottom) / 2;
+          w = 13;
+          h = 11;
+        } else {
+          ax = (left + right) / 2;
+          ay = bottom - 1;
+          w = 36;
+          h = 12;
+        }
       }
       cb.btn.style.width = w + 'px';
       cb.btn.style.height = h + 'px';
@@ -5643,32 +5665,64 @@ function pageRuleta(user) {
     svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
     while (svg.firstChild) svg.removeChild(svg.firstChild);
 
-    var cy = H / 2;
-    var marginY = Math.max(5, H * 0.065);
-    var band = Math.min(44, Math.max(22, H * 0.19));
-    var half = band / 2;
-    var R = Math.max(22, (H - 2 * marginY - band) / 2);
-    var left = half + 8;
-    var right = W - half - 8;
-    var L = Math.max(40, (right - left) - 2 * R);
-    var arc = Math.PI * R;
-    var P = 2 * L + 2 * arc;
-    var step = P / TRACK_ORDER.length;
-
-    function pointAt(s, offset) {
-      s = ((s % P) + P) % P;
-      var rr = R + offset;
-      if (s < L) return [left + R + s, cy - R - offset];
-      if (s < L + arc) {
-        var a = -Math.PI / 2 + ((s - L) / arc) * Math.PI;
-        return [right - R + rr * Math.cos(a), cy + rr * Math.sin(a)];
-      }
-      if (s < 2 * L + arc) {
-        var d = s - L - arc;
-        return [right - R - d, cy + R + offset];
-      }
-      var a2 = Math.PI / 2 + ((s - 2 * L - arc) / arc) * Math.PI;
-      return [left + R + rr * Math.cos(a2), cy + rr * Math.sin(a2)];
+    /* Pista vertical nativa (portrait): estadio parado con arcos arriba/abajo y
+       rectas laterales largas; los números/etiquetas son texto horizontal (sin rotar). */
+    var verticalTrack = H > W * 1.15 && W < 700;
+    var band, half, R, L, arc, P, step, pointAt;
+    if (verticalTrack) {
+      var cxV = W / 2;
+      var marginX = Math.max(6, W * 0.045);
+      band = Math.min(42, Math.max(26, W * 0.17));
+      half = band / 2;
+      R = Math.max(30, (W - 2 * marginX - band) / 2);
+      var topV = half + 8;
+      var bottomV = H - half - 8;
+      L = Math.max(40, (bottomV - topV) - 2 * R);
+      arc = Math.PI * R;
+      P = 2 * L + 2 * arc;
+      step = P / TRACK_ORDER.length;
+      pointAt = function (s, offset) {
+        s = ((s % P) + P) % P;
+        var rr = R + offset;
+        if (s < L) return [cxV + R + offset, topV + R + s];
+        if (s < L + arc) {
+          var a = ((s - L) / arc) * Math.PI;
+          return [cxV + rr * Math.cos(a), bottomV - R + rr * Math.sin(a)];
+        }
+        if (s < 2 * L + arc) {
+          var d = s - L - arc;
+          return [cxV - R - offset, bottomV - R - d];
+        }
+        var a2 = Math.PI + ((s - 2 * L - arc) / arc) * Math.PI;
+        return [cxV + rr * Math.cos(a2), topV + R + rr * Math.sin(a2)];
+      };
+    } else {
+      var cy = H / 2;
+      var marginY = Math.max(5, H * 0.065);
+      band = Math.min(44, Math.max(22, H * 0.19));
+      half = band / 2;
+      R = Math.max(22, (H - 2 * marginY - band) / 2);
+      var left = half + 8;
+      var right = W - half - 8;
+      L = Math.max(40, (right - left) - 2 * R);
+      arc = Math.PI * R;
+      P = 2 * L + 2 * arc;
+      step = P / TRACK_ORDER.length;
+      pointAt = function (s, offset) {
+        s = ((s % P) + P) % P;
+        var rr = R + offset;
+        if (s < L) return [left + R + s, cy - R - offset];
+        if (s < L + arc) {
+          var a = -Math.PI / 2 + ((s - L) / arc) * Math.PI;
+          return [right - R + rr * Math.cos(a), cy + rr * Math.sin(a)];
+        }
+        if (s < 2 * L + arc) {
+          var d = s - L - arc;
+          return [right - R - d, cy + R + offset];
+        }
+        var a2 = Math.PI / 2 + ((s - 2 * L - arc) / arc) * Math.PI;
+        return [left + R + rr * Math.cos(a2), cy + rr * Math.sin(a2)];
+      };
     }
 
     function stadiumPath(offset) {
@@ -5716,7 +5770,7 @@ function pageRuleta(user) {
       'stroke-width': 1.2
     }));
 
-    var fontSize = Math.max(10, Math.min(14, band * 0.43));
+    var fontSize = verticalTrack ? Math.max(11, Math.min(15, band * 0.42)) : Math.max(10, Math.min(14, band * 0.43));
     for (var i = 0; i < TRACK_ORDER.length; i++) {
       var n = TRACK_ORDER[i];
       var s0 = i * step;
@@ -6057,6 +6111,8 @@ function pageRuleta(user) {
     });
     for (var j = 0; j < cells.length; j++) {
       var cell = cells[j];
+      /* Las zonas internas (caballo/calle/esquina/línea) ya se actualizaron arriba */
+      if (cell.classList && cell.classList.contains('rlt-zone')) continue;
       var ck = cell.dataset.betType + ':' + (cell.dataset.betValue === undefined ? '' : cell.dataset.betValue);
       var amount = totals[ck] || 0;
       var stack = cell.querySelector('.rlt-stack');

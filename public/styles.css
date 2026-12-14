@@ -12842,9 +12842,10 @@ body.rlt-page .topbar-inner:has(.rlt-orient-tip:not([hidden])) .topright {
 }
 
 /* ===================== Pager móvil: ajustes vertical (portrait) ===================== */
+.rlt-lbl-v { display: none; }
+
 @media (pointer: coarse) and (orientation: portrait) {
-  /* En vertical el paño y la pista se rotan 90° (como la app de referencia):
-     la mesa ocupa el alto del teléfono y entra completa, sin scroll. */
+  /* ===== Paño y Pista verticales NATIVOS (sin rotar: todos los textos derechos) ===== */
   body.rlt-page #rlt-stage .rlt-felt-wrap {
     justify-content: stretch;
     align-items: stretch;
@@ -12857,125 +12858,280 @@ body.rlt-page .topbar-inner:has(.rlt-orient-tip:not([hidden])) .topright {
     max-height: 100%;
     min-height: 0;
     width: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    display: block;
     overflow: hidden;
-    container-type: size;
     touch-action: pan-y;
-    -webkit-overflow-scrolling: auto;
   }
 
-  /* Caja previa a la rotación: ancho = alto visible, alto = ancho visible.
-     Al rotar 90° queda exactamente del tamaño del área de juego. */
+  /* ---- PAÑO VERTICAL: 0 arriba | [exteriores][3x12 números + 2:1][docenas] ---- */
   body.rlt-page #rlt-stage .rlt-felt-wrap .rlt-board {
-    flex: 0 0 auto;
-    align-self: center;
-    width: calc(100cqh - 10px) !important;
-    height: calc(100cqw - 10px) !important;
+    --rlt-v21: clamp(22px, calc(var(--vvh, 100dvh) * 0.032), 28px);
+    display: grid !important;
+    grid-template-columns: 40px minmax(0, 1fr) 58px !important;
+    grid-template-rows: auto minmax(0, 1fr) !important;
+    gap: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
     min-width: 0 !important;
     min-height: 0 !important;
     max-width: none !important;
     max-height: none !important;
-    transform: rotate(90deg);
-    transform-origin: 50% 50%;
-    padding: 4px 5px !important;
-    gap: 2px !important;
+    transform: none !important;
+    padding: 3px 4px !important;
+    border-width: 1.5px;
+    border-radius: 11px;
     overflow: hidden;
+    box-sizing: border-box;
   }
 
-  /* Paño rotado: 0 arriba, 3 columnas x 12 filas, docenas/afueras como columnas laterales */
-  body.rlt-page #rlt-stage .rlt-board-main {
-    flex: 1 1 auto;
-    height: auto;
-    min-height: 0;
-    grid-template-columns: 32px minmax(0, 1fr) !important;
-    gap: 2px !important;
-  }
+  body.rlt-page #rlt-stage .rlt-board-main { display: contents !important; }
 
   body.rlt-page #rlt-stage .rlt-zero {
-    width: 32px !important;
-    border-radius: 6px 3px 3px 6px;
+    grid-column: 1 / -1 !important;
+    grid-row: 1 !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 32px;
+    padding: 4px !important;
+    border: 1.5px solid rgba(248, 231, 181, 0.68) !important;
+    border-bottom: 0 !important;
+    border-radius: 8px 8px 0 0 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-zero .rlt-num-label {
+    font-size: 1.05rem !important;
   }
 
   body.rlt-page #rlt-stage .rlt-grid {
+    grid-column: 2 !important;
+    grid-row: 2 !important;
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    grid-template-rows: repeat(12, minmax(0, 1fr)) var(--rlt-v21) !important;
+    gap: 0 !important;
     height: 100%;
-    grid-template-columns: repeat(12, minmax(0, 1fr)) minmax(26px, 0.82fr) !important;
-    grid-template-rows: repeat(3, minmax(0, 1fr));
-    gap: 2px !important;
+    width: auto !important;
+    min-width: 0 !important;
+    border: 1.5px solid rgba(248, 231, 181, 0.68);
+    border-top: 0;
+    border-radius: 0 0 8px 8px;
+    background: #0c2f20;
+    overflow: visible;
+    box-sizing: border-box;
   }
 
-  body.rlt-page #rlt-stage .rlt-grid .rlt-num-label,
-  body.rlt-page #rlt-stage .rlt-zero .rlt-num-label,
-  body.rlt-page #rlt-stage .rlt-col .rlt-num-label {
-    font-size: 0.82rem !important;
+  body.rlt-page #rlt-stage .rlt-grid .rlt-num {
+    order: var(--rlt-n);
+    min-height: 0 !important;
+    height: auto;
+    padding: 2px !important;
+    border-radius: 0;
   }
 
-  body.rlt-page #rlt-stage .rlt-dozens,
-  body.rlt-page #rlt-stage .rlt-outside {
-    height: 26px;
-    flex: 0 0 26px;
-    gap: 2px !important;
+  body.rlt-page #rlt-stage .rlt-grid .rlt-col {
+    min-height: 0 !important;
+    height: auto;
+    padding: 2px !important;
+    border-radius: 0;
+    font-size: 0.62rem !important;
   }
 
-  body.rlt-page #rlt-stage .rlt-dozens .rlt-cell,
-  body.rlt-page #rlt-stage .rlt-outside .rlt-cell {
-    height: 26px !important;
-    padding: 0 2px !important;
+  body.rlt-page #rlt-stage .rlt-grid .rlt-col[data-bet-value="1"] {
+    grid-row: 13 !important;
+    grid-column: 1 !important;
   }
 
-  body.rlt-page #rlt-stage .rlt-dozens .rlt-num-label,
-  body.rlt-page #rlt-stage .rlt-outside .rlt-num-label {
-    font-size: 0.56rem !important;
-    gap: 2px;
-    white-space: nowrap;
+  body.rlt-page #rlt-stage .rlt-grid .rlt-col[data-bet-value="2"] {
+    grid-row: 13 !important;
+    grid-column: 2 !important;
   }
 
-  body.rlt-page #rlt-stage .rlt-dozens .rlt-num-label em { font-size: 0.44rem; }
+  body.rlt-page #rlt-stage .rlt-grid .rlt-col[data-bet-value="3"] {
+    grid-row: 13 !important;
+    grid-column: 3 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-grid .rlt-num-label {
+    font-size: clamp(0.9rem, 4.4vw, 1.08rem) !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-grid > .rlt-cell {
+    border: 0;
+    border-right: 1px solid rgba(248, 231, 181, 0.5);
+    border-bottom: 1px solid rgba(248, 231, 181, 0.5);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  }
+
+  body.rlt-page #rlt-stage .rlt-grid > .rlt-col {
+    border-top: 1px solid rgba(248, 231, 181, 0.6);
+    border-bottom: 0;
+  }
+
+  body.rlt-page #rlt-stage .rlt-zones-layer {
+    position: absolute;
+    inset: -1.5px;
+    pointer-events: none;
+  }
 
   body.rlt-page #rlt-stage .rlt-dozens {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    margin-left: 34px !important;
-    margin-right: 28px !important;
+    grid-column: 3 !important;
+    grid-row: 2 !important;
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: repeat(3, minmax(0, 1fr)) !important;
+    gap: 0 !important;
+    height: auto;
+    margin: 0 0 calc(var(--rlt-v21) + 3px) 0 !important;
+    border: 1.5px solid rgba(248, 231, 181, 0.68);
+    border-top: 0;
+    border-left: 0;
+    border-radius: 0 0 8px 0;
+    background: #0c2f20;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+
+  body.rlt-page #rlt-stage .rlt-dozens > .rlt-cell {
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 2px 2px !important;
+    border: 0 !important;
+    border-bottom: 1px solid rgba(248, 231, 181, 0.5) !important;
+    border-radius: 0 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-dozens > .rlt-cell:last-child {
+    border-bottom: 0 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-dozens .rlt-num-label {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    font-size: 0.52rem !important;
+    line-height: 1.05;
+    letter-spacing: 0.01em;
+    text-align: center;
+  }
+
+  body.rlt-page #rlt-stage .rlt-dozens .rlt-lbl-full { display: none !important; }
+  body.rlt-page #rlt-stage .rlt-dozens .rlt-lbl-v { display: inline !important; }
+
+  body.rlt-page #rlt-stage .rlt-dozens em {
+    display: block;
+    margin-left: 0;
+    font-size: 0.44rem;
+    line-height: 1;
   }
 
   body.rlt-page #rlt-stage .rlt-outside {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    margin-left: 34px !important;
-    margin-right: 0 !important;
+    grid-column: 1 !important;
+    grid-row: 2 !important;
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: repeat(6, minmax(0, 1fr)) !important;
+    gap: 0 !important;
+    height: auto;
+    margin: 0 0 calc(var(--rlt-v21) + 3px) 0 !important;
+    border: 1.5px solid rgba(248, 231, 181, 0.68);
+    border-top: 0;
+    border-right: 0;
+    border-radius: 0 0 0 8px;
+    background: #0c2f20;
+    overflow: hidden;
+    box-sizing: border-box;
   }
 
-  /* Pista rotada: óvalo parado (alto > ancho) llenando la pantalla 3; fichas en columna lateral */
-  body.rlt-page.rlt-track-mode #rlt-stage .rlt-felt-wrap {
-    justify-content: center;
+  body.rlt-page #rlt-stage .rlt-outside > .rlt-cell {
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 2px 1px !important;
+    border: 0 !important;
+    border-bottom: 1px solid rgba(248, 231, 181, 0.5) !important;
+    border-radius: 0 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside > .rlt-cell:last-child {
+    border-bottom: 0 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside .rlt-num-label {
+    font-size: 0.56rem !important;
+    letter-spacing: 0.01em;
+    line-height: 1.05;
+  }
+
+  /* Rombo rojo / negro como en la mesa de referencia */
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-red,
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-black {
+    background: #0c2f20 !important;
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-red .rlt-num-label,
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-black .rlt-num-label {
+    display: flex;
     align-items: center;
+    justify-content: center;
+    font-size: 0 !important;
+    gap: 0;
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-red .rlt-num-label::before,
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-black .rlt-num-label::before {
+    content: '';
+    display: block;
+    width: 14px;
+    height: 14px;
+    transform: rotate(45deg);
+    border-radius: 1px;
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.55), 0 1px 4px rgba(0, 0, 0, 0.6);
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-red .rlt-num-label::before {
+    background: linear-gradient(180deg, #d32230, #8f1622);
+  }
+
+  body.rlt-page #rlt-stage .rlt-outside .rlt-out.is-black .rlt-num-label::before {
+    background: linear-gradient(180deg, #263244, #070b12);
+  }
+
+  /* ---- PISTA VERTICAL NATIVA: óvalo parado con números y etiquetas horizontales ---- */
+  body.rlt-page.rlt-track-mode #rlt-stage .rlt-felt-wrap {
+    justify-content: stretch;
+    align-items: stretch;
   }
 
   body.rlt-page.rlt-track-mode #rlt-stage .rlt-scroll {
     flex: 1 1 auto;
     height: 100%;
     max-height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    display: block;
     overflow: hidden;
   }
 
   body.rlt-page.rlt-track-mode #rlt-stage .rlt-felt-wrap .rlt-board {
-    flex: 0 0 auto;
-    width: calc(100cqh - 10px) !important;
-    height: calc(100cqw - 10px) !important;
-    transform: rotate(90deg);
+    display: flex !important;
+    flex-direction: column;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    padding: 3px 4px !important;
+    transform: none !important;
   }
 
   body.rlt-page.rlt-track-mode #rlt-stage .rlt-racetrack {
-    width: 100%;
-    height: 100%;
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    justify-content: center;
-    gap: 3px;
+    justify-content: stretch;
+    gap: 4px;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
     padding: 0;
   }
 
@@ -12988,32 +13144,42 @@ body.rlt-page .topbar-inner:has(.rlt-orient-tip:not([hidden])) .topright {
     max-height: none !important;
   }
 
+  body.rlt-page.rlt-track-mode #rlt-stage .rlt-racetrack-center {
+    flex-direction: column !important;
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+    width: min(74%, 220px);
+    max-width: 74%;
+  }
+
+  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-call {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    padding: 4px 8px;
+    font-size: 0.62rem;
+    border-radius: 10px;
+  }
+
+  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-call em { font-size: 0.52rem; }
+
   body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-footer {
     flex: 0 0 30px;
     width: 100%;
     padding: 0 2px;
-    gap: 2px 6px;
+    gap: 2px 8px;
     justify-content: center;
     align-items: center;
   }
 
-  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-title { font-size: 0.5rem; }
+  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-title { font-size: 0.54rem; }
 
   body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-chips .rlt-chip-btn {
-    height: 24px !important;
-    padding: 0 7px 0 4px !important;
-    font-size: 0.52rem !important;
+    height: 26px !important;
+    padding: 0 8px 0 4px !important;
+    border-radius: 999px !important;
+    font-size: 0.56rem !important;
   }
-
-  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-call {
-    min-width: 84px;
-    min-height: 38px;
-    padding: 2px 8px;
-    border-radius: 9px;
-    font-size: 0.58rem;
-  }
-
-  body.rlt-page.rlt-track-mode #rlt-stage .rlt-track-call em { font-size: 0.46rem; }
 
   body.rlt-page #rlt-stage .rlt-view-bar .rlt-coverage { font-size: 0.44rem !important; }
   .rlt-pager-dot { font-size: 0.48rem; }
