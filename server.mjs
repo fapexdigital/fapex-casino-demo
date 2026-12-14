@@ -4336,6 +4336,11 @@ function pageRuleta(user) {
 
   const body = `
   <section class="rlt-console" id="rlt-stage">
+    <nav class="rlt-pager-nav" id="rlt-pager-nav" aria-label="Pantallas de la ruleta: Rueda, Paño y Pista">
+      <button type="button" class="rlt-pager-dot is-active" data-page="1" aria-current="step" aria-label="Pantalla 1: Rueda"><i aria-hidden="true"></i><span>Rueda</span></button>
+      <button type="button" class="rlt-pager-dot" data-page="2" aria-label="Pantalla 2: Paño"><i aria-hidden="true"></i><span>Paño</span></button>
+      <button type="button" class="rlt-pager-dot" data-page="3" aria-label="Pantalla 3: Pista"><i aria-hidden="true"></i><span>Pista</span></button>
+    </nav>
     <div class="rlt-sr-only">Juego propio. Este SÍ usa tu saldo real de la demo. Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</div>
     <div class="rlt-console-top">
       <div class="rlt-side-left">
@@ -4470,6 +4475,7 @@ function pageRuleta(user) {
           <button class="btn btn-ghost btn-sm rlt-repeat" id="rlt-repeat" type="button" disabled aria-label="Repetir última apuesta" title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir</button>
           <button class="btn btn-ghost btn-sm rlt-undo" id="rlt-undo" type="button" disabled aria-label="Deshacer última ficha" title="Quita la última ficha o jugada agregada">${icon('undo')} Deshacer</button>
           <button class="btn btn-ghost btn-sm rlt-clear" id="rlt-clear" type="button" aria-label="Borrar todas las fichas" title="Quita todas las fichas y jugadas activas">${icon('trash')} Borrar</button>
+          <button class="btn btn-ghost btn-sm rlt-pager-sound" id="rlt-pager-sound" type="button" aria-label="Silenciar sonidos" aria-pressed="true" title="Sonido activado · clic para silenciar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.2v5.6h3.7l4.6 3.7V5.5L7.7 9.2H4z" fill="currentColor"/><path class="rlt-snd-wave" d="M15.4 8.7c1.2 1 1.2 5.6 0 6.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path class="rlt-snd-wave" d="M18.1 6.2c2.5 2.2 2.5 9.4 0 11.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path class="rlt-snd-slash" d="M5 5l14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span class="rlt-sr-only">Sonido</span></button>
           <button class="btn btn-ghost btn-sm rlt-fullscreen" id="rlt-fullscreen" type="button" aria-label="Pantalla completa" title="Pantalla completa">${icon('fullscreen')} Pantalla completa</button>
         </div>
         <div class="rlt-tabs" role="tablist" aria-label="Herramientas de la ruleta">
@@ -4516,14 +4522,12 @@ function pageRuleta(user) {
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>Salir</span>
     </button>
-    <div class="rlt-rotate-overlay" id="rlt-rotate-overlay" role="dialog" aria-modal="true" aria-labelledby="rlt-rotate-title" hidden>
-      <div class="rlt-rotate-card">
-        <div class="rlt-rotate-phone" aria-hidden="true"></div>
-        <strong id="rlt-rotate-title">Girá tu teléfono para jugar</strong>
-        <p>La ruleta se ve mejor en horizontal</p>
-        <button type="button" class="rlt-rotate-skip" id="rlt-rotate-skip">Seguir en vertical igual</button>
-      </div>
-    </div>
+    <button type="button" class="rlt-orient-tip" id="rlt-orient-tip" hidden aria-label="Mejor en horizontal: girá el teléfono (tocá para ocultar)" title="Mejor en horizontal · tocá para ocultar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10.2 18.4h3.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M3.2 8.6a9.6 9.6 0 0 1 3-4.1M20.8 8.6a9.6 9.6 0 0 0-3-4.1" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" opacity=".75"/></svg>
+      <span class="rlt-orient-long">Mejor en horizontal</span>
+      <span class="rlt-orient-short">Horizontal</span>
+      <b aria-hidden="true">×</b>
+    </button>
   </section>
 
   <details class="rlt-more" id="rlt-more">
@@ -4653,6 +4657,7 @@ function pageRuleta(user) {
   var wheelWrapEl = document.getElementById('rlt-wheel-wrap');
   var wheelV2Canvas = document.getElementById('rlt-wheel-v2');
   var soundBtn = document.getElementById('rlt-sound-btn');
+  var pagerSoundBtn = document.getElementById('rlt-pager-sound');
   var wheelV2 = null;
   if (window.RuletaV2Wheel && wheelV2Canvas) {
     try { wheelV2 = window.RuletaV2Wheel.create(wheelV2Canvas, { background: false }); } catch (e) { wheelV2 = null; }
@@ -4668,41 +4673,61 @@ function pageRuleta(user) {
   }
 
   function refreshSoundBtn() {
-    if (!soundBtn || !wheelV2) return;
+    if (!wheelV2) return;
     var muted = wheelV2.isMuted();
-    soundBtn.classList.toggle('is-muted', muted);
-    soundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
-    soundBtn.setAttribute('aria-label', muted ? 'Activar sonidos' : 'Silenciar sonidos');
-    soundBtn.title = muted ? 'Sonido silenciado · clic para activar' : 'Sonido activado · clic para silenciar';
+    var label = muted ? 'Activar sonidos' : 'Silenciar sonidos';
+    var tip = muted ? 'Sonido silenciado · clic para activar' : 'Sonido activado · clic para silenciar';
+    if (soundBtn) {
+      soundBtn.classList.toggle('is-muted', muted);
+      soundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
+      soundBtn.setAttribute('aria-label', label);
+      soundBtn.title = tip;
+    }
+    if (pagerSoundBtn) {
+      pagerSoundBtn.classList.toggle('is-muted', muted);
+      pagerSoundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
+      pagerSoundBtn.setAttribute('aria-label', label);
+      pagerSoundBtn.title = tip;
+    }
+  }
+  function toggleSoundAll() {
+    if (!wheelV2) return;
+    wheelV2.toggleMuted();
+    if (!wheelV2.isMuted()) wheelV2.uiClick(0.8);
+    refreshSoundBtn();
   }
   if (soundBtn && wheelV2) {
-    soundBtn.addEventListener('click', function () {
-      wheelV2.toggleMuted();
-      if (!wheelV2.isMuted()) wheelV2.uiClick(0.8);
-      refreshSoundBtn();
-    });
+    soundBtn.addEventListener('click', toggleSoundAll);
+    refreshSoundBtn();
+  }
+  if (pagerSoundBtn && wheelV2) {
+    pagerSoundBtn.addEventListener('click', toggleSoundAll);
     refreshSoundBtn();
   }
 
-  /* ---------- Overlay móvil táctil en vertical: "Girá tu teléfono" ---------- */
-  var rotateOverlay = document.getElementById('rlt-rotate-overlay');
-  var rotateSkip = document.getElementById('rlt-rotate-skip');
+  /* ---------- Badge discreto en vertical ("Mejor en horizontal"): NO bloquea ---------- */
+  var orientTip = document.getElementById('rlt-orient-tip');
+  var topbarInnerEl = document.querySelector('.topbar-inner');
+  if (orientTip && topbarInnerEl && orientTip.parentElement !== topbarInnerEl) {
+    var topRightEl = topbarInnerEl.querySelector('.topright');
+    topbarInnerEl.insertBefore(orientTip, topRightEl || null);
+  }
   var rotateDismissed = false;
   try { rotateDismissed = window.sessionStorage.getItem('fapex.rlt.rotateDismissed') === '1'; } catch (e) {}
   var coarseMq = window.matchMedia ? window.matchMedia('(pointer: coarse)') : null;
   var portraitMq = window.matchMedia ? window.matchMedia('(orientation: portrait)') : null;
   function isTouchLike() { return (coarseMq && coarseMq.matches) || (navigator.maxTouchPoints || 0) > 0; }
   function syncRotateOverlay() {
-    if (!rotateOverlay) return;
+    document.body.classList.remove('rlt-rotate-blocked');
+    if (!orientTip) return;
     var portrait = portraitMq ? portraitMq.matches : (window.innerHeight > window.innerWidth);
     var narrow = window.innerWidth <= 900;
     var show = !rotateDismissed && isTouchLike() && portrait && narrow;
-    rotateOverlay.hidden = !show;
-    document.body.classList.toggle('rlt-rotate-blocked', show);
+    orientTip.hidden = !show;
     if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
   }
-  if (rotateSkip) {
-    rotateSkip.addEventListener('click', function () {
+  if (orientTip) {
+    orientTip.addEventListener('click', function () {
       rotateDismissed = true;
       try { window.sessionStorage.setItem('fapex.rlt.rotateDismissed', '1'); } catch (e) {}
       syncRotateOverlay();
@@ -4716,6 +4741,193 @@ function pageRuleta(user) {
   if (coarseMq && coarseMq.addEventListener) coarseMq.addEventListener('change', syncRotateOverlay);
   if (portraitMq && portraitMq.addEventListener) portraitMq.addEventListener('change', syncRotateOverlay);
   syncRotateOverlay();
+
+  /* ---------- Pager móvil (pointer coarse): pantalla 1 Rueda, 2 Paño, 3 Pista ---------- */
+  var pagerMq = window.matchMedia ? window.matchMedia('(pointer: coarse)') : null;
+  var pagerDots = Array.prototype.slice.call(document.querySelectorAll('.rlt-pager-dot'));
+  var pagerPage = 1;
+  function isPagerActive() { return !!(pagerMq && pagerMq.matches); }
+  function syncPagerUi() {
+    var active = isPagerActive();
+    document.body.classList.toggle('rlt-pager-active', active);
+    document.body.classList.toggle('rlt-pager-1', pagerPage === 1);
+    document.body.classList.toggle('rlt-pager-2', pagerPage === 2);
+    document.body.classList.toggle('rlt-pager-3', pagerPage === 3);
+    pagerDots.forEach(function (d) {
+      var on = Number(d.getAttribute('data-page')) === pagerPage;
+      d.classList.toggle('is-active', on);
+      if (on) d.setAttribute('aria-current', 'step'); else d.removeAttribute('aria-current');
+    });
+    if (active) {
+      viewBtns.forEach(function (b) {
+        var v = b.getAttribute('data-view');
+        var on = (pagerPage === 3 && v === 'track') || (pagerPage === 2 && v === 'felt');
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+  }
+  function pagerRelayout() {
+    setTimeout(function () {
+      if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+      if (pagerPage === 2) { try { layoutZones(); } catch (e) {} }
+      if (pagerPage === 3) { try { buildRacetrack(); renderBets(); } catch (e) {} }
+    }, 50);
+  }
+  function goToPage(page) {
+    page = Math.max(1, Math.min(3, Number(page) || 1));
+    if (page === pagerPage) return;
+    var prev = pagerPage;
+    pagerPage = page;
+    if (page === 2) {
+      if (tableView !== 'felt') setTableView('felt', false);
+    } else if (page === 3) {
+      if (tableView !== 'track') setTableView('track', false);
+    }
+    var pageScroller = document.querySelector('.rlt-felt-wrap .rlt-scroll');
+    if (pageScroller) pageScroller.scrollLeft = 0;
+    syncPagerUi();
+    if (page >= 2) {
+      try { playViewEnter(); } catch (e) {}
+    } else {
+      document.body.classList.remove('rlt-pager-slide-left', 'rlt-pager-slide-right');
+      void document.body.offsetWidth;
+      document.body.classList.add(page > prev ? 'rlt-pager-slide-right' : 'rlt-pager-slide-left');
+      setTimeout(function () {
+        document.body.classList.remove('rlt-pager-slide-left', 'rlt-pager-slide-right');
+      }, 380);
+    }
+    pagerRelayout();
+  }
+  pagerDots.forEach(function (d) {
+    d.addEventListener('click', function () {
+      if (!isPagerActive()) return;
+      goToPage(Number(d.getAttribute('data-page')));
+    });
+  });
+  if (pagerMq && pagerMq.addEventListener) {
+    pagerMq.addEventListener('change', function () {
+      syncPagerUi();
+      pagerRelayout();
+    });
+  }
+
+  /* ---------- Swipe horizontal: derecha->izquierda avanza, izquierda->derecha retrocede ---------- */
+  /* En pantallas con scroll horizontal interno (paño/pista en vertical) el gesto
+     pertenece al scroll salvo que el contenedor esté en el borde en esa dirección;
+     los arrastres lentos (>500 ms) o verticales no cambian de pantalla. */
+  var swipeStart = null;
+  var lastTouchSwipeTs = 0;
+  var SWIPE_MIN_DX = 52;
+  var SWIPE_MAX_DY = 40;
+  var SWIPE_MAX_MS = 500;
+  var SWIPE_BLOCK_SEL = '.rlt-pager-nav, .rlt-view-thumbs, .rlt-tools, .rlt-spin-col, .rlt-chips-col, .rlt-bottom-bar, .rlt-sound-btn, .rlt-fs-fab, .rlt-fs-exit, .rlt-orient-tip, .rlt-tool-panel, .rlt-readout, .rlt-history-box, .rlt-view-bar, .rlt-topbar, .topbar, .rlt-more';
+  function swipeScrollableAncestor(el) {
+    var cur = el;
+    while (cur && cur !== stageEl && cur.nodeType === 1) {
+      var cs = window.getComputedStyle(cur);
+      var ox = cs.overflowX;
+      if ((ox === 'auto' || ox === 'scroll') && cur.scrollWidth > cur.clientWidth + 2) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  function swipeCanStart(target) {
+    if (!stageEl || !target || !stageEl.contains(target)) return false;
+    if (target.closest && target.closest(SWIPE_BLOCK_SEL)) return false;
+    return true;
+  }
+  function swipeBegin(x, y, id, target) {
+    swipeStart = { x: x, y: y, id: id, t: Date.now(), cancelled: false, horizontal: false, scroller: swipeScrollableAncestor(target) };
+  }
+  function swipeMove(x, y) {
+    if (!swipeStart || swipeStart.cancelled) return false;
+    var dx = x - swipeStart.x;
+    var dy = y - swipeStart.y;
+    if (Math.abs(dy) > SWIPE_MAX_DY && Math.abs(dy) >= Math.abs(dx)) { swipeStart.cancelled = true; return false; }
+    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+      if (!swipeStart.horizontal) {
+        var sc = swipeStart.scroller;
+        if (sc) {
+          var atLeft = sc.scrollLeft <= 2;
+          var atRight = sc.scrollLeft + sc.clientWidth >= sc.scrollWidth - 2;
+          var canPage = dx < 0 ? atRight : atLeft;
+          if (!canPage) { swipeStart.cancelled = true; return false; }
+        }
+        swipeStart.horizontal = true;
+      }
+      return true;
+    }
+    return false;
+  }
+  function swipeEnd(x, y) {
+    var s = swipeStart;
+    swipeStart = null;
+    if (!s || s.cancelled) return;
+    var dx = x - s.x;
+    var dy = y - s.y;
+    var dt = Date.now() - s.t;
+    if (dt > SWIPE_MAX_MS) return;
+    if (Math.abs(dx) < SWIPE_MIN_DX) return;
+    if (Math.abs(dy) > SWIPE_MAX_DY) return;
+    if (Math.abs(dy) > Math.abs(dx)) return;
+    if (dx < 0) goToPage(pagerPage + 1);
+    else goToPage(pagerPage - 1);
+  }
+  function swipeCancel() { swipeStart = null; }
+  if (stageEl) {
+    stageEl.addEventListener('touchstart', function (ev) {
+      if (!isPagerActive()) { swipeCancel(); return; }
+      if (ev.touches && ev.touches.length !== 1) { swipeCancel(); return; }
+      var t = ev.touches && ev.touches[0];
+      if (!t) return;
+      lastTouchSwipeTs = Date.now();
+      if (!swipeCanStart(ev.target)) { swipeCancel(); return; }
+      swipeBegin(t.clientX, t.clientY, t.identifier, ev.target);
+    }, { passive: true });
+    stageEl.addEventListener('touchmove', function (ev) {
+      if (!swipeStart) return;
+      var t = null;
+      if (ev.touches) {
+        for (var i = 0; i < ev.touches.length; i++) if (ev.touches[i].identifier === swipeStart.id) t = ev.touches[i];
+      }
+      if (!t) return;
+      if (swipeMove(t.clientX, t.clientY)) {
+        if (ev.cancelable) ev.preventDefault();
+      }
+    }, { passive: false });
+    function onStageTouchDone(ev) {
+      if (!swipeStart) return;
+      var t = null;
+      if (ev.changedTouches) {
+        for (var i = 0; i < ev.changedTouches.length; i++) if (ev.changedTouches[i].identifier === swipeStart.id) t = ev.changedTouches[i];
+      }
+      if (!t) return;
+      lastTouchSwipeTs = Date.now();
+      swipeEnd(t.clientX, t.clientY);
+    }
+    stageEl.addEventListener('touchend', onStageTouchDone, { passive: true });
+    stageEl.addEventListener('touchcancel', function () { lastTouchSwipeTs = Date.now(); swipeCancel(); }, { passive: true });
+
+    /* Mouse (solo con pager móvil activo; útil para pruebas de escritorio emulado) */
+    stageEl.addEventListener('mousedown', function (ev) {
+      if (!isPagerActive() || ev.button !== 0) return;
+      if (Date.now() - lastTouchSwipeTs < 800) return;
+      if (!swipeCanStart(ev.target)) return;
+      swipeBegin(ev.clientX, ev.clientY, 'mouse', ev.target);
+    });
+    window.addEventListener('mousemove', function (ev) {
+      if (!swipeStart || swipeStart.id !== 'mouse') return;
+      swipeMove(ev.clientX, ev.clientY);
+    });
+    window.addEventListener('mouseup', function (ev) {
+      if (!swipeStart || swipeStart.id !== 'mouse') return;
+      if (Date.now() - lastTouchSwipeTs < 800) { swipeCancel(); return; }
+      swipeEnd(ev.clientX, ev.clientY);
+    });
+  }
+
   var chipEls = Array.prototype.slice.call(document.querySelectorAll('.rlt-chip-btn'));
   var callBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-call-btn'));
   var callDescEl = document.getElementById('rlt-call-desc');
@@ -6470,7 +6682,12 @@ function pageRuleta(user) {
 
   viewBtns.forEach(function (btn) {
     btn.addEventListener('click', function () {
-      setTableView(btn.getAttribute('data-view'), true);
+      var view = btn.getAttribute('data-view');
+      if (isPagerActive()) {
+        goToPage(view === 'track' ? 3 : 2);
+      } else {
+        setTableView(view, true);
+      }
     });
   });
 
@@ -6535,6 +6752,7 @@ function pageRuleta(user) {
   updateCallButtonMeta();
   updateRtpInfo();
   updateFullscreenLabel();
+  syncPagerUi();
   renderBets();
   renderHistory();
   renderStats();
