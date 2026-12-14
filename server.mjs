@@ -3917,6 +3917,8 @@ function pageRuleta(user) {
       var num = WHEEL_ORDER[i];
       var center = i * STEP;
       wheelEl.appendChild(svgEl('path', {
+        class: 'rlt-sector',
+        'data-number': String(num),
         d: annularSector(220, 220, 68, 198, center - STEP / 2, center + STEP / 2),
         fill: sectorColor(num),
         stroke: '#0a0e17',
@@ -3945,13 +3947,23 @@ function pageRuleta(user) {
   function animateWheel(number) {
     var idx = WHEEL_ORDER.indexOf(number);
     if (idx < 0) idx = 0;
-    var targetMod = (((-idx * STEP) % 360) + 360) % 360;
+    // Ángulos medidos en sentido horario desde las 12. El casillero idx se
+    // dibuja centrado en idx * STEP; la rueda lo gira wheelRotation y la
+    // órbita ubica la pelotita en ballRotation. Para que la pelotita caiga
+    // en el centro del casillero ganador:
+    //   idx * STEP + wheelRotation ≡ ballRotation (mod 360)
+    // La pelotita hace 7 vueltas antihorarias y frena siempre en las 12
+    // (ballTarget = 0), así que la rueda compensa con -idx * STEP.
+    var ballTarget = 0;
+    var currentBall = ((ballRotation % 360) + 360) % 360;
+    var ballDelta = ((currentBall - ballTarget) % 360 + 360) % 360;
+    ballRotation -= 360 * 7 + ballDelta;
+    if (orbitEl) orbitEl.style.transform = 'rotate(' + ballRotation.toFixed(2) + 'deg)';
+    var targetMod = (((ballTarget - idx * STEP) % 360) + 360) % 360;
     var currentMod = ((wheelRotation % 360) + 360) % 360;
     var delta = (((targetMod - currentMod) % 360) + 360) % 360;
     wheelRotation += 360 * 5 + delta;
     if (wheelEl) wheelEl.style.transform = 'rotate(' + wheelRotation.toFixed(2) + 'deg)';
-    ballRotation -= 360 * 7 + 180;
-    if (orbitEl) orbitEl.style.transform = 'rotate(' + ballRotation.toFixed(2) + 'deg)';
   }
 
   /* ---------- Apuestas ---------- */
@@ -4084,7 +4096,16 @@ function pageRuleta(user) {
     renderBets();
   }
 
+  function highlightWinningSector(number) {
+    if (!wheelEl) return;
+    var paths = wheelEl.querySelectorAll('.rlt-sector');
+    for (var i = 0; i < paths.length; i++) {
+      paths[i].classList.toggle('is-winning', paths[i].getAttribute('data-number') === String(number));
+    }
+  }
+
   function showResult(payload) {
+    highlightWinningSector(payload.number);
     var colorLabel = payload.color === 'red' ? 'Rojo' : payload.color === 'black' ? 'Negro' : 'Verde';
     resultBall.textContent = String(payload.number);
     resultBall.dataset.color = payload.color;
