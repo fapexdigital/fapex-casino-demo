@@ -578,6 +578,32 @@ function layout({ title, user, body, bare = false, active = '' }) {
   <title>${esc(title)} · ${esc(BRAND.name)} — ${esc(BRAND.tagline)}</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/public/styles.css?v=7" />
+  <script>
+    /* Alto/ancho visible real (visualViewport) para layout móvil en Safari iOS:
+       las barras dinámicas hacen que 100dvh no coincida con lo que se ve. */
+    (function () {
+      var de = document.documentElement;
+      function syncVvh() {
+        var vv = window.visualViewport;
+        var h = vv && vv.height ? vv.height : window.innerHeight;
+        var w = vv && vv.width ? vv.width : window.innerWidth;
+        de.style.setProperty('--vvh', Math.round(h) + 'px');
+        de.style.setProperty('--vvw', Math.round(w) + 'px');
+        de.style.setProperty('--vvtop', Math.round((vv && vv.offsetTop) || 0) + 'px');
+      }
+      syncVvh();
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', syncVvh);
+        window.visualViewport.addEventListener('scroll', syncVvh);
+      }
+      window.addEventListener('resize', syncVvh);
+      window.addEventListener('orientationchange', function () {
+        syncVvh();
+        setTimeout(syncVvh, 120);
+        setTimeout(syncVvh, 350);
+      });
+    })();
+  </script>
 </head>
 <body${bare ? ' class="is-bare"' : ''}>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -1812,6 +1838,10 @@ function pageCrash(user) {
       </div>
     </div>
   </section>
+  <button type="button" class="crash-fs-exit" id="crash-fs-exit" hidden aria-label="Salir de pantalla completa" title="Salir de pantalla completa">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>Salir</span>
+  </button>
   </div>
 
   <details class="card crash-after">
@@ -3917,29 +3947,69 @@ function pageCrash(user) {
     }
   });
 
-  if (fsBtn) {
-    if (!document.fullscreenEnabled || !arenaEl.requestFullscreen) {
-      fsBtn.hidden = true;
-    } else {
-      fsBtn.addEventListener('click', function () {
-        try {
-          if (document.fullscreenElement) {
-            document.exitFullscreen();
-          } else {
-            var p = arenaEl.requestFullscreen();
-            if (p && p.catch) p.catch(function () {});
-          }
-        } catch (e) { /* pantalla completa opcional */ }
-      });
-      document.addEventListener('fullscreenchange', function () {
-        var on = document.fullscreenElement === arenaEl;
-        fsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-        fsBtn.setAttribute('aria-label', on ? 'Salir de pantalla completa' : 'Pantalla completa');
-        fsBtn.title = on ? 'Salir de pantalla completa' : 'Pantalla completa';
-        setTimeout(resizeCanvas, 60);
-      });
-    }
+  /* ---------- Pantalla completa Crash: API nativa o pseudo-FS (iPhone Safari) ---------- */
+  var crashPseudoFs = false;
+  var crashFsExit = document.getElementById('crash-fs-exit');
+  function crashCanNativeFs() {
+    return !!(arenaEl && document.fullscreenEnabled && typeof arenaEl.requestFullscreen === 'function');
   }
+  function crashFsActive() {
+    return !!document.fullscreenElement || crashPseudoFs;
+  }
+  function crashSyncFsUi() {
+    var nativeOn = !!document.fullscreenElement;
+    var pseudoOn = crashPseudoFs && !nativeOn && !document.fullscreenElement;
+    var active = nativeOn || crashPseudoFs;
+    document.body.classList.toggle('crash-pseudo-fs', pseudoOn);
+    document.body.classList.toggle('crash-fs-on', active);
+    if (fsBtn) {
+      fsBtn.classList.toggle('is-on', active);
+      fsBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      fsBtn.setAttribute('aria-label', active ? 'Salir de pantalla completa' : 'Pantalla completa');
+      fsBtn.title = active ? 'Salir de pantalla completa' : 'Pantalla completa';
+    }
+    if (crashFsExit) crashFsExit.hidden = !pseudoOn;
+    setTimeout(resizeCanvas, 60);
+  }
+  function crashEnterPseudoFs() {
+    if (crashPseudoFs) return;
+    crashPseudoFs = true;
+    crashSyncFsUi();
+    try { window.scrollTo(0, 0); } catch (e) {}
+  }
+  function crashExitPseudoFs() {
+    if (!crashPseudoFs) return;
+    crashPseudoFs = false;
+    crashSyncFsUi();
+  }
+  function crashToggleFs() {
+    if (!arenaEl) return;
+    if (document.fullscreenElement) {
+      try { if (document.exitFullscreen) document.exitFullscreen(); } catch (e) {}
+      return;
+    }
+    if (crashPseudoFs) { crashExitPseudoFs(); return; }
+    if (crashCanNativeFs()) {
+      try {
+        var p = arenaEl.requestFullscreen();
+        if (p && typeof p.then === 'function') {
+          p.then(function () { setTimeout(resizeCanvas, 60); }, function () { crashEnterPseudoFs(); });
+        }
+        return;
+      } catch (e) { /* cae al pseudo-fullscreen */ }
+    }
+    crashEnterPseudoFs();
+  }
+  if (fsBtn) fsBtn.addEventListener('click', crashToggleFs);
+  if (crashFsExit) crashFsExit.addEventListener('click', crashExitPseudoFs);
+  document.addEventListener('fullscreenchange', crashSyncFsUi);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && crashPseudoFs) crashExitPseudoFs();
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () { setTimeout(resizeCanvas, 40); });
+  }
+  crashSyncFsUi();
 
   /* ---------- Tabs de la sala ---------- */
 
@@ -4301,6 +4371,10 @@ function pageRuleta(user) {
             <path class="rlt-snd-slash" d="M5 5l14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
           </svg>
         </button>
+        <button type="button" class="rlt-fs-fab" id="rlt-fs-fab" aria-label="Pantalla completa" aria-pressed="false" title="Pantalla completa">
+          <svg class="rlt-fs-ico-expand" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg class="rlt-fs-ico-compress" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
       </div>
 
       <div class="rlt-top-right">
@@ -4393,10 +4467,10 @@ function pageRuleta(user) {
           </label>
         </div>
         <div class="rlt-actions">
-          <button class="btn btn-ghost btn-sm rlt-repeat" id="rlt-repeat" type="button" disabled title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir</button>
-          <button class="btn btn-ghost btn-sm rlt-undo" id="rlt-undo" type="button" disabled title="Quita la última ficha o jugada agregada">${icon('undo')} Deshacer</button>
-          <button class="btn btn-ghost btn-sm rlt-clear" id="rlt-clear" type="button" title="Quita todas las fichas y jugadas activas">${icon('trash')} Borrar</button>
-          <button class="btn btn-ghost btn-sm rlt-fullscreen" id="rlt-fullscreen" type="button">${icon('fullscreen')} Pantalla completa</button>
+          <button class="btn btn-ghost btn-sm rlt-repeat" id="rlt-repeat" type="button" disabled aria-label="Repetir última apuesta" title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir</button>
+          <button class="btn btn-ghost btn-sm rlt-undo" id="rlt-undo" type="button" disabled aria-label="Deshacer última ficha" title="Quita la última ficha o jugada agregada">${icon('undo')} Deshacer</button>
+          <button class="btn btn-ghost btn-sm rlt-clear" id="rlt-clear" type="button" aria-label="Borrar todas las fichas" title="Quita todas las fichas y jugadas activas">${icon('trash')} Borrar</button>
+          <button class="btn btn-ghost btn-sm rlt-fullscreen" id="rlt-fullscreen" type="button" aria-label="Pantalla completa" title="Pantalla completa">${icon('fullscreen')} Pantalla completa</button>
         </div>
         <div class="rlt-tabs" role="tablist" aria-label="Herramientas de la ruleta">
           <button type="button" class="rlt-tab" data-panel="calls" aria-expanded="false">Jugadas</button>
@@ -4436,6 +4510,19 @@ function pageRuleta(user) {
         </div>
       </div>
 
+    </div>
+
+    <button type="button" class="rlt-fs-exit" id="rlt-fs-exit" hidden aria-label="Salir de pantalla completa" title="Salir de pantalla completa">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Salir</span>
+    </button>
+    <div class="rlt-rotate-overlay" id="rlt-rotate-overlay" role="dialog" aria-modal="true" aria-labelledby="rlt-rotate-title" hidden>
+      <div class="rlt-rotate-card">
+        <div class="rlt-rotate-phone" aria-hidden="true"></div>
+        <strong id="rlt-rotate-title">Girá tu teléfono para jugar</strong>
+        <p>La ruleta se ve mejor en horizontal</p>
+        <button type="button" class="rlt-rotate-skip" id="rlt-rotate-skip">Seguir en vertical igual</button>
+      </div>
     </div>
   </section>
 
@@ -4502,15 +4589,6 @@ function pageRuleta(user) {
       </section>
     </div>
   </details>
-
-  <div class="rlt-rotate-overlay" id="rlt-rotate-overlay" role="dialog" aria-modal="true" aria-labelledby="rlt-rotate-title" hidden>
-    <div class="rlt-rotate-card">
-      <div class="rlt-rotate-phone" aria-hidden="true"></div>
-      <strong id="rlt-rotate-title">Girá tu teléfono para jugar</strong>
-      <p>La ruleta se ve mejor en horizontal</p>
-      <button type="button" class="rlt-rotate-skip" id="rlt-rotate-skip">Seguir en vertical igual</button>
-    </div>
-  </div>
 <script src="/public/ruleta-v2-wheel.js"></script>
 <script>
 (function () {
@@ -4540,6 +4618,8 @@ function pageRuleta(user) {
   var partageToggle = document.getElementById('rlt-partage');
   var rtpInfoEl = document.getElementById('rlt-rtp-info');
   var fullBtn = document.getElementById('rlt-fullscreen');
+  var fsFab = document.getElementById('rlt-fs-fab');
+  var fsExit = document.getElementById('rlt-fs-exit');
   var stageEl = document.getElementById('rlt-stage');
   var gridEl = document.getElementById('rlt-grid');
   var zonesLayer = document.getElementById('rlt-zones-layer');
@@ -6196,12 +6276,77 @@ function pageRuleta(user) {
       : 'RTP ' + RTP_LABEL + ' · con La Partage: ' + RTP_PARTAGE_LABEL + ' en simples';
   }
 
+  /* ---------- Pantalla completa Ruleta: API nativa o pseudo-FS (iPhone Safari) ---------- */
+  var fsPseudo = false;
+  var fsPrevScroll = 0;
+  function nativeFsAvailable() {
+    return !!(stageEl && document.fullscreenEnabled && typeof stageEl.requestFullscreen === 'function');
+  }
+  function syncFullscreenState() {
+    var nativeOn = !!document.fullscreenElement;
+    var pseudoOn = fsPseudo && !nativeOn;
+    var active = nativeOn || pseudoOn;
+    document.body.classList.toggle('rlt-pseudo-fs', pseudoOn);
+    document.body.classList.toggle('rlt-fs-on', active);
+    if (fullBtn) {
+      var label = active ? 'Salir de pantalla completa' : 'Pantalla completa';
+      if (fullBtn.lastChild && fullBtn.lastChild.nodeType === 3) fullBtn.lastChild.textContent = ' ' + label;
+      else fullBtn.textContent = label;
+      fullBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      fullBtn.setAttribute('aria-label', label);
+      fullBtn.title = label;
+    }
+    if (fsFab) {
+      fsFab.classList.toggle('is-on', active);
+      fsFab.setAttribute('aria-pressed', active ? 'true' : 'false');
+      fsFab.setAttribute('aria-label', active ? 'Salir de pantalla completa' : 'Pantalla completa');
+      fsFab.title = active ? 'Salir de pantalla completa' : 'Pantalla completa';
+    }
+    if (fsExit) fsExit.hidden = !pseudoOn;
+    if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+    try { layoutZones(); } catch (e) {}
+  }
   function updateFullscreenLabel() {
-    if (!fullBtn) return;
-    var isFs = !!document.fullscreenElement;
-    var label = isFs ? 'Salir de pantalla completa' : 'Pantalla completa';
-    if (fullBtn.lastChild && fullBtn.lastChild.nodeType === 3) fullBtn.lastChild.textContent = ' ' + label;
-    else fullBtn.textContent = label;
+    syncFullscreenState();
+  }
+  function relayoutAfterFs() {
+    setTimeout(function () {
+      if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+      if (typeof layoutZones === 'function') layoutZones();
+    }, 80);
+  }
+  function enterPseudoFs() {
+    if (fsPseudo) return;
+    fsPrevScroll = window.scrollY || window.pageYOffset || 0;
+    fsPseudo = true;
+    syncFullscreenState();
+    try { window.scrollTo(0, 0); } catch (e) {}
+    relayoutAfterFs();
+  }
+  function exitPseudoFs() {
+    if (!fsPseudo) return;
+    fsPseudo = false;
+    syncFullscreenState();
+    try { window.scrollTo(0, fsPrevScroll); } catch (e) {}
+    relayoutAfterFs();
+  }
+  function toggleFullscreen() {
+    if (!stageEl) return;
+    if (document.fullscreenElement) {
+      try { if (document.exitFullscreen) document.exitFullscreen(); } catch (e) {}
+      return;
+    }
+    if (fsPseudo) { exitPseudoFs(); return; }
+    if (nativeFsAvailable()) {
+      try {
+        var p = stageEl.requestFullscreen();
+        if (p && typeof p.then === 'function') {
+          p.then(relayoutAfterFs, function () { enterPseudoFs(); });
+        }
+        return;
+      } catch (e) { /* cae al pseudo-fullscreen */ }
+    }
+    enterPseudoFs();
   }
 
   if (board) {
@@ -6329,20 +6474,13 @@ function pageRuleta(user) {
     });
   });
 
-  if (fullBtn) {
-    fullBtn.addEventListener('click', function () {
-      if (!stageEl) return;
-      try {
-        if (document.fullscreenElement) {
-          if (document.exitFullscreen) document.exitFullscreen();
-        } else if (stageEl.requestFullscreen) {
-          var p = stageEl.requestFullscreen();
-          if (p && typeof p.catch === 'function') p.catch(function () {});
-        }
-      } catch (e) { /* fullscreen no disponible */ }
-    });
-  }
-  document.addEventListener('fullscreenchange', updateFullscreenLabel);
+  if (fullBtn) fullBtn.addEventListener('click', toggleFullscreen);
+  if (fsFab) fsFab.addEventListener('click', toggleFullscreen);
+  if (fsExit) fsExit.addEventListener('click', exitPseudoFs);
+  document.addEventListener('fullscreenchange', syncFullscreenState);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && fsPseudo) exitPseudoFs();
+  });
   document.addEventListener('visibilitychange', function () {
     document.body.classList.toggle('rlt-tab-hidden', document.hidden);
   });
@@ -6409,6 +6547,17 @@ function pageRuleta(user) {
       renderBets();
     }
   });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      syncRotateOverlay();
+      if (wheelV2) { try { wheelV2.resize(); } catch (e) {} }
+      if (typeof layoutZones === 'function') layoutZones();
+      if (tableView === 'track') {
+        buildRacetrack();
+        renderBets();
+      }
+    });
+  }
   if (window.ResizeObserver && gridEl) {
     var zoneObserver = new ResizeObserver(function () {
       if (tableView === 'felt') layoutZones();

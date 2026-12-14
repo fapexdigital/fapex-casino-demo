@@ -4286,8 +4286,9 @@ body.is-bare .wrap {
 }
 
 /* Crash (multijugador, layout compacto para ventana normal) */
-html:has(.crash-shell),
-html:has(.crash-shell) body {
+/* OJO: no poner overflow-x:clip en <html>; en Chromium/iOS eso bloquea el
+   scroll vertical de toda la página. El clip horizontal va solo en body. */
+body:has(.crash-shell) {
   overflow-x: clip;
 }
 
@@ -7542,7 +7543,8 @@ main.wrap:has(.crash-shell) {
    Ruleta 2.0 · consola de casino (layout tipo roulettesimulator)
    ------------------------------------------------------------------ */
 body.rlt-page {
-  overflow-x: hidden;
+  /* clip no crea contenedor de scroll: no bloquea el scroll vertical en iOS */
+  overflow-x: clip;
   background:
     radial-gradient(1100px 520px at 50% -8%, rgba(34, 197, 94, 0.2), transparent 62%),
     radial-gradient(900px 480px at 88% 108%, rgba(245, 196, 81, 0.08), transparent 60%),
@@ -10735,17 +10737,28 @@ body.rlt-rotate-blocked {
 
 /* ===================== Móvil en horizontal (poca altura): todo en una pantalla ===================== */
 @media (orientation: landscape) and (max-height: 500px) and (max-width: 1000px) {
-  html,
-  body.rlt-page {
-    height: 100% !important;
-    max-height: 100dvh !important;
-    overflow: hidden !important;
+  /* Sin overflow:hidden en html/body: en iPhone Safari el alto visible real
+     (visualViewport) puede ser menor que 100dvh y el usuario tiene que poder
+     desplazarse. La altura sale de --vvh (la setea el script del <head> con
+     window.visualViewport, con 100dvh como respaldo). */
+  html {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
   }
 
   body.rlt-page {
+    /* Alturas proporcionales al alto visible real (visualViewport): con la
+       barra de Safari el vvh baja (~330) y todo tiene que entrar igual. */
+    --rlt-top-h: clamp(90px, calc(var(--vvh, 100dvh) * 0.29), 118px);
     display: flex;
     flex-direction: column;
-    min-height: 100dvh;
+    height: auto !important;
+    max-height: none !important;
+    min-height: var(--vvh, 100dvh);
+    overflow-x: clip !important;
+    overflow-y: visible !important;
+    touch-action: pan-x pan-y pinch-zoom;
   }
 
   /* Header compacto */
@@ -10813,14 +10826,13 @@ body.rlt-rotate-blocked {
     left: 0;
     right: 0;
     z-index: 60;
-    max-height: calc(100dvh - 33px);
+    max-height: calc(var(--vvh, 100dvh) - 33px);
     overflow-y: auto;
   }
 
   body.rlt-page #main.wrap {
-    flex: 1 1 auto;
-    min-height: 0;
-    height: calc(100dvh - 33px);
+    flex: 0 0 auto;
+    min-height: calc(var(--vvh, 100dvh) - 33px);
     max-width: none;
     padding: 2px 6px !important;
     display: flex;
@@ -10828,15 +10840,18 @@ body.rlt-rotate-blocked {
   }
 
   body.rlt-page #rlt-stage.rlt-console {
-    flex: 1 1 auto;
-    height: calc(100dvh - 37px);
-    min-height: 0 !important;
+    flex: 0 0 auto;
+    height: auto;
+    /* Minimo = alto visible - topbar. La fila del tablero tiene piso (112px) y
+       la de herramientas es auto (envuelve en 2 lineas si hace falta): si algo
+       no entra, el stage crece y la pagina se puede scrollear (sin overflow:hidden). */
+    min-height: calc(var(--vvh, 100dvh) - 37px) !important;
     max-width: none;
     margin: 0;
     gap: 2px !important;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 118px 16px minmax(0, 1fr) 28px 24px;
+    grid-template-rows: var(--rlt-top-h) 15px minmax(104px, 1fr) 24px auto;
   }
 
   .rlt-more {
@@ -10849,8 +10864,8 @@ body.rlt-rotate-blocked {
     grid-template-columns: 104px minmax(0, 1fr) 190px;
     grid-template-areas: 'readout wheel side';
     align-items: center;
-    height: 118px !important;
-    max-height: 118px;
+    height: var(--rlt-top-h) !important;
+    max-height: var(--rlt-top-h);
     min-height: 0;
     margin: 0 !important;
     gap: 5px;
@@ -10936,8 +10951,8 @@ body.rlt-rotate-blocked {
     order: 0 !important;
     justify-self: center;
     align-self: center;
-    width: 118px !important;
-    height: 118px !important;
+    width: var(--rlt-top-h) !important;
+    height: var(--rlt-top-h) !important;
     max-width: none;
     aspect-ratio: 1 / 1;
     margin: 0 !important;
@@ -10977,7 +10992,7 @@ body.rlt-rotate-blocked {
     flex-direction: column !important;
     align-items: stretch !important;
     gap: 3px !important;
-    height: 118px;
+    height: var(--rlt-top-h);
     min-height: 0;
     overflow: hidden;
   }
@@ -11049,8 +11064,8 @@ body.rlt-rotate-blocked {
 
   /* Barra de cobertura/límites fina */
   #rlt-stage .rlt-view-bar {
-    height: 16px;
-    min-height: 16px;
+    height: 15px;
+    min-height: 15px;
     padding: 0 2px !important;
     gap: 4px 6px !important;
     flex-wrap: nowrap !important;
@@ -11340,9 +11355,9 @@ body.rlt-rotate-blocked {
     grid-template-areas: 'balance status total' !important;
     align-items: center !important;
     gap: 8px !important;
-    height: 28px;
-    min-height: 28px !important;
-    padding: 2px 8px !important;
+    height: 24px;
+    min-height: 24px !important;
+    padding: 1px 8px !important;
     border-radius: 9px;
     overflow: hidden;
   }
@@ -11403,36 +11418,57 @@ body.rlt-rotate-blocked {
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
   }
 
-  /* Barra de herramientas en una sola línea */
+  /* Barra de herramientas: puede envolver en 2 líneas; nunca recorta botones */
   #rlt-stage .rlt-tools {
-    height: 24px;
-    min-height: 0;
+    height: auto;
+    min-height: 22px;
+    align-self: stretch;
   }
 
   #rlt-stage .rlt-toolbar {
-    height: 24px;
-    padding: 1px 6px !important;
-    gap: 2px 6px !important;
-    flex-wrap: nowrap !important;
+    height: auto;
+    min-height: 22px;
+    padding: 0 5px !important;
+    gap: 2px 5px !important;
+    flex-wrap: wrap !important;
     align-items: center !important;
     border-radius: 8px;
-    overflow: hidden;
+    overflow: visible;
   }
 
   #rlt-stage .rlt-toggles {
     width: auto !important;
-    flex: 0 0 auto;
-    gap: 2px 8px !important;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    gap: 2px 6px !important;
+    min-width: 0;
   }
 
   #rlt-stage .rlt-switch {
     gap: 3px !important;
     font-size: 0.52rem !important;
+    line-height: 1;
+  }
+
+  #rlt-stage .rlt-switch-track {
+    width: 24px;
+    height: 13px;
+  }
+
+  #rlt-stage .rlt-switch-track::after {
+    width: 9px;
+    height: 9px;
+  }
+
+  #rlt-stage .rlt-switch input:checked + .rlt-switch-track::after {
+    transform: translateX(11px);
   }
 
   #rlt-stage .rlt-actions {
-    flex-wrap: nowrap !important;
-    gap: 3px !important;
+    flex: 0 1 auto;
+    flex-wrap: wrap !important;
+    gap: 2px 3px !important;
+    min-width: 0;
   }
 
   #rlt-stage .rlt-actions .btn {
@@ -11441,9 +11477,11 @@ body.rlt-rotate-blocked {
     gap: 2px;
     border-radius: 6px;
     font-size: 0.5rem !important;
+    white-space: nowrap;
   }
 
   #rlt-stage .rlt-actions .btn .icon {
+    flex: 0 0 auto;
     width: 11px;
     height: 11px;
   }
@@ -11467,7 +11505,7 @@ body.rlt-rotate-blocked {
     position: fixed;
     inset: auto 8px 8px 8px;
     z-index: 120;
-    max-height: 76dvh;
+    max-height: calc(var(--vvh, 100dvh) - 16px);
     overflow: auto;
   }
 }
@@ -11608,4 +11646,298 @@ body.rlt-rotate-blocked {
     height: 84px;
     min-height: 84px;
   }
+}
+
+/* ===================== Pantalla completa móvil (Ruleta y Crash) ===================== */
+/* Botón flotante de pantalla completa en la rueda (Ruleta): siempre visible,
+   refleja el estado (expandir/contraer) y comparte acción con el botón de la barra. */
+.rlt-fs-fab {
+  display: grid;
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  z-index: 9;
+  pointer-events: auto !important;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  place-items: center;
+  cursor: pointer;
+  color: #071b12;
+  background: linear-gradient(180deg, #f9e3a6, #e2b24a);
+  border: 1px solid rgba(255, 244, 214, 0.8);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5), 0 0 0 2px rgba(4, 20, 12, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  transition: transform 0.15s ease, filter 0.2s ease, box-shadow 0.2s ease;
+}
+
+.rlt-fs-fab svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+.rlt-fs-fab .rlt-fs-ico-compress {
+  display: none;
+}
+
+.rlt-fs-fab.is-on .rlt-fs-ico-expand {
+  display: none;
+}
+
+.rlt-fs-fab.is-on .rlt-fs-ico-compress {
+  display: block;
+}
+
+.rlt-fs-fab:hover {
+  transform: translateY(-1px);
+  filter: brightness(1.06);
+}
+
+.rlt-fs-fab:active {
+  transform: scale(0.95);
+}
+
+.rlt-fs-fab:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .rlt-fs-fab {
+    width: 36px;
+    height: 36px;
+  }
+
+  .rlt-fs-fab svg {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* En horizontal móvil el botón acompaña al de sonido (24px) sobre la rueda */
+@media (orientation: landscape) and (max-height: 500px) and (max-width: 1000px) {
+  #rlt-stage .rlt-fs-fab {
+    width: 24px !important;
+    height: 24px !important;
+    top: -4px !important;
+    left: -4px !important;
+  }
+
+  #rlt-stage .rlt-fs-fab svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+/* Botón "Salir" (pastilla flotante) que aparece solo en pseudo-pantalla completa */
+.rlt-fs-exit,
+.crash-fs-exit {
+  display: none;
+  position: fixed;
+  top: max(8px, env(safe-area-inset-top, 0px));
+  right: max(10px, env(safe-area-inset-right, 0px));
+  z-index: 1000;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 196, 81, 0.75);
+  background: rgba(4, 20, 12, 0.94);
+  color: #ffe9b0;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.rlt-fs-exit svg,
+.crash-fs-exit svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.rlt-fs-exit[hidden],
+.crash-fs-exit[hidden] {
+  display: none !important;
+}
+
+.rlt-fs-exit:hover,
+.crash-fs-exit:hover {
+  background: rgba(10, 40, 24, 0.98);
+  border-color: #ffe9b0;
+}
+
+/* Crash: "Salir" arriba al centro para no tapar las herramientas del escenario */
+.crash-fs-exit {
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(8, 10, 26, 0.94);
+  border-color: rgba(167, 139, 250, 0.75);
+  color: #f3e8ff;
+}
+
+.crash-fs-exit:hover {
+  background: rgba(20, 16, 48, 0.98);
+  border-color: #f3e8ff;
+}
+
+/* ---------- Ruleta: pseudo-pantalla completa (fallback sin Fullscreen API) ---------- */
+body.rlt-pseudo-fs {
+  overflow: hidden !important;
+}
+
+body.rlt-pseudo-fs .topbar,
+body.rlt-pseudo-fs .foot,
+body.rlt-pseudo-fs .rlt-more,
+body.rlt-pseudo-fs .skip-link {
+  display: none !important;
+}
+
+body.rlt-pseudo-fs .rlt-fs-exit {
+  display: inline-flex;
+}
+
+body.rlt-pseudo-fs #main.wrap {
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  height: auto !important;
+  flex: 0 0 auto !important;
+  overflow: visible !important;
+}
+
+body.rlt-pseudo-fs #rlt-stage.rlt-console {
+  position: fixed;
+  top: var(--vvtop, 0px);
+  left: 0;
+  z-index: 900;
+  width: var(--vvw, 100vw);
+  max-width: none !important;
+  height: var(--vvh, 100dvh);
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  /* espacio arriba para la pastilla "Salir" */
+  padding: 42px 8px 8px !important;
+  box-sizing: border-box;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  border-radius: 0;
+  background:
+    radial-gradient(1100px 520px at 50% -8%, rgba(34, 197, 94, 0.2), transparent 62%),
+    linear-gradient(180deg, #071b12 0%, #04120c 48%, #020a06 100%);
+}
+
+/* En horizontal móvil, pseudo-FS mantiene el grid compacto y aprovecha el alto */
+@media (orientation: landscape) and (max-height: 500px) and (max-width: 1000px) {
+  body.rlt-pseudo-fs #rlt-stage.rlt-console {
+    padding: 40px 6px 6px !important;
+    /* Si el alto visible real es muy chico (barras de Safari), el tablero
+       conserva un mínimo usable y el stage scrollea por dentro. */
+    grid-template-rows: var(--rlt-top-h) 15px minmax(120px, 1fr) 24px auto;
+  }
+
+  /* Pantallas de teléfono angostas (≤700px de ancho): acciones solo ícono
+     con aria-label/title, para que la barra de herramientas entre en una línea. */
+  #rlt-stage .rlt-actions .btn {
+    white-space: nowrap;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 500px) and (max-width: 700px) {
+  /* En ≤720px hay reglas generales que dan width:100% y flex:1 a las acciones:
+     en horizontal móvil las pasamos a íconos compactos con aria-label/title. */
+  #rlt-stage .rlt-actions {
+    width: auto !important;
+    flex: 0 1 auto !important;
+    flex-wrap: wrap !important;
+  }
+
+  #rlt-stage .rlt-actions .btn,
+  #rlt-stage .rlt-actions .rlt-clear,
+  #rlt-stage .rlt-actions .rlt-repeat,
+  #rlt-stage .rlt-actions .rlt-undo {
+    flex: 0 0 auto !important;
+    width: 22px !important;
+    min-width: 0 !important;
+    padding: 0 !important;
+    justify-content: center;
+    gap: 0;
+    font-size: 0 !important;
+  }
+}
+
+/* ---------- Crash: pseudo-pantalla completa (fallback sin Fullscreen API) ---------- */
+body.crash-pseudo-fs {
+  overflow: hidden !important;
+}
+
+body.crash-pseudo-fs .topbar,
+body.crash-pseudo-fs .foot,
+body.crash-pseudo-fs .skip-link {
+  display: none !important;
+}
+
+body.crash-pseudo-fs .crash-fs-exit {
+  display: inline-flex;
+}
+
+body.crash-pseudo-fs main.wrap:has(.crash-shell) {
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  height: auto !important;
+  flex: 0 0 auto !important;
+  overflow: visible !important;
+}
+
+body.crash-pseudo-fs .crash-shell {
+  width: 100% !important;
+  max-width: none !important;
+  margin: 0 !important;
+}
+
+body.crash-pseudo-fs .crash-arena {
+  position: fixed;
+  top: var(--vvtop, 0px);
+  left: 0;
+  z-index: 900;
+  width: var(--vvw, 100vw);
+  max-width: none !important;
+  height: var(--vvh, 100dvh);
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* En pseudo-FS el arena scrollea por dentro: que los hijos no se aplasten
+   (si no, flex-shrink recorta el escenario en vez de generar scroll). */
+body.crash-pseudo-fs .crash-arena > * {
+  flex-shrink: 0;
+}
+
+body.crash-pseudo-fs .crash-arena .crash-screen {
+  height: clamp(210px, 46vh, 340px);
+}
+
+body.crash-pseudo-fs .crash-tool.is-on {
+  border-color: rgba(245, 196, 81, 0.85);
+  color: #ffe9b0;
+  background: rgba(245, 196, 81, 0.18);
 }
