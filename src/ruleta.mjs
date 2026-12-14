@@ -40,8 +40,109 @@ export const BET_TYPES = Object.freeze([
   'high',
   'dozen',
   'column',
+  'split',
+  'street',
+  'corner',
+  'line',
   'call',
 ]);
+
+export const SIMPLE_BET_TYPES = Object.freeze(['red', 'black', 'even', 'odd', 'low', 'high']);
+const SIMPLE_BET_SET = new Set(SIMPLE_BET_TYPES);
+
+export const NUMBER_BET_MULTIPLIER = Object.freeze({
+  split: 18, // 17:1
+  street: 12, // 11:1
+  corner: 9, // 8:1
+  line: 6, // 5:1
+});
+
+const NUMBER_BET_ALIASES = Object.freeze({
+  sixline: 'line',
+  six_line: 'line',
+  'six-line': 'line',
+});
+
+function canonicalBetType(type) {
+  return NUMBER_BET_ALIASES[type] || type;
+}
+
+export const NUMBER_BET_COMBOS = (() => {
+  const out = { split: [], street: [], corner: [], line: [] };
+  const seen = { split: new Set(), street: new Set(), corner: new Set(), line: new Set() };
+  const add = (type, nums) => {
+    const sorted = [...nums].sort((a, b) => a - b);
+    const key = sorted.join(',');
+    if (seen[type].has(key)) return;
+    seen[type].add(key);
+    out[type].push(Object.freeze(sorted));
+  };
+  // Caballos: dentro de cada columna (1-2, 2-3, 4-5, ...), horizontales
+  // (1-4, 2-5, ..., 33-36) y los tres con el 0 (0-1, 0-2, 0-3).
+  for (let c = 0; c < 12; c++) {
+    const b = 3 * c + 1;
+    add('split', [b, b + 1]);
+    add('split', [b + 1, b + 2]);
+  }
+  for (let n = 1; n <= 33; n++) add('split', [n, n + 3]);
+  add('split', [0, 1]);
+  add('split', [0, 2]);
+  add('split', [0, 3]);
+  // Calles: las 12 columnas verticales + 0-1-2 y 0-2-3.
+  for (let c = 0; c < 12; c++) {
+    const b = 3 * c + 1;
+    add('street', [b, b + 1, b + 2]);
+  }
+  add('street', [0, 1, 2]);
+  add('street', [0, 2, 3]);
+  // Esquinas: intersecciones de dos columnas contiguas y dos filas contiguas
+  // + la esquina 0-1-2-3.
+  for (let c = 1; c <= 11; c++) {
+    const b = 3 * (c - 1) + 1;
+    add('corner', [b, b + 1, b + 3, b + 4]);
+    add('corner', [b + 1, b + 2, b + 4, b + 5]);
+  }
+  add('corner', [0, 1, 2, 3]);
+  // Líneas: dos calles contiguas (1-6, 7-12, ..., 31-36).
+  for (let k = 0; k < 6; k++) {
+    add('line', [6 * k + 1, 6 * k + 2, 6 * k + 3, 6 * k + 4, 6 * k + 5, 6 * k + 6]);
+  }
+  return Object.freeze({
+    split: Object.freeze(out.split),
+    street: Object.freeze(out.street),
+    corner: Object.freeze(out.corner),
+    line: Object.freeze(out.line),
+  });
+})();
+
+function normalizeNumberList(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  const seen = new Set();
+  for (const n of raw) {
+    if (!Number.isInteger(n) || n < 0 || n > 36 || seen.has(n)) return null;
+    seen.add(n);
+    out.push(n);
+  }
+  out.sort((a, b) => a - b);
+  return out;
+}
+
+export function betNumberList(bet) {
+  if (!bet || typeof bet !== 'object') return null;
+  const raw = bet.numbers !== undefined ? bet.numbers : bet.value;
+  return normalizeNumberList(raw);
+}
+
+export function isValidNumbersBet(type, numbers) {
+  const kind = canonicalBetType(type);
+  const combos = NUMBER_BET_COMBOS[kind];
+  if (!combos) return false;
+  const nums = normalizeNumberList(numbers);
+  if (!nums) return false;
+  const key = nums.join(',');
+  return combos.some((c) => c.join(',') === key);
+}
 
 // Tipos que exigen `value` (número, docena o columna).
 const VALUE_TYPES = new Set(['straight', 'dozen', 'column']);
@@ -195,9 +296,13 @@ export function validateBets(bets) {
     if (!bet || typeof bet !== 'object' || Array.isArray(bet)) {
       return { ok: false, message: `${label}: tiene que ser un objeto { type, value?, amountCents }.` };
     }
-    const type = bet.type;
-    if (typeof type !== 'string' || !BET_TYPES.includes(type)) {
-      return { ok: false, message: `${label}: tipo de apuesta inválido (${JSON.stringify(type)}).` };
+    const rawType = bet.type;
+    if (typeof rawType !== 'string') {
+      return { ok: false, message: `${label}: tipo de apuesta inválido (${JSON.stringify(rawType)}).` };
+    }
+    const type = canonicalBetType(rawType);
+    if (!BET_TYPES.includes(type)) {
+      return { ok: false, message: `${label}: tipo de apuesta inválido (${JSON.stringify(rawType)}).` };
     }
     const amountCents = bet.amountCents;
     if (typeof amountCents !== 'number' || !Number.isInteger(amountCents)) {
@@ -208,6 +313,16 @@ export function validateBets(bets) {
         ok: false,
         message: `${label}: el monto tiene que estar entre ${MIN_CHIP_CENTS} y ${MAX_CHIP_CENTS} centavos.`,
       };
+    }
+    if (NUMBER_BET_COMBOS[type]) {
+      const rawNumbers = bet.numbers !== undefined ? bet.numbers : bet.value;
+      const nums = normalizeNumberList(rawNumbers);
+      if (!nums || !isValidNumbersBet(type, nums)) {
+        return { ok: false, message: `${label}: ${rawType} inválido (${JSON.stringify(rawNumbers)}); no es una combinación válida del paño.` };
+      }
+      totalBetCents += amountCents;
+      normalized.push({ type, numbers: nums, amountCents });
+      continue;
     }
     if (type === 'call') {
       if (!isCallBetType(bet.value)) {
@@ -273,6 +388,11 @@ export function betMultiplier(bet, n) {
     }
     return mult;
   }
+  const canonicalType = canonicalBetType(bet && bet.type);
+  if (NUMBER_BET_MULTIPLIER[canonicalType]) {
+    const nums = betNumberList(bet);
+    return nums && nums.includes(n) ? NUMBER_BET_MULTIPLIER[canonicalType] : 0;
+  }
   switch (bet.type) {
     case 'straight':
       return bet.value === n ? 36 : 0;
@@ -298,9 +418,12 @@ export function betMultiplier(bet, n) {
 }
 
 // Evalúa todas las fichas contra el número sorteado.
-export function evaluateBets(bets, number) {
+// options.laPartage: en 0 devuelve 50% de las apuestas simples (red/black/even/odd/low/high).
+export function evaluateBets(bets, number, options = {}) {
   if (!isValidNumber(number)) throw new RangeError(`Número de ruleta inválido: ${JSON.stringify(number)}`);
+  const laPartage = options && options.laPartage === true;
   let totalWinCents = 0;
+  let totalPartageRefundCents = 0;
   const payouts = bets.map((bet) => {
     if (bet && bet.type === 'call') {
       const components = callBetComponents(bet);
@@ -330,21 +453,51 @@ export function evaluateBets(bets, number) {
         costCents: callBetCostCents(bet),
         multiplier,
         winCents,
+        partageRefundCents: 0,
         components: detail,
+      };
+    }
+    const type = canonicalBetType(bet.type);
+    if (NUMBER_BET_MULTIPLIER[type]) {
+      const nums = betNumberList(bet) || [];
+      const hit = nums.includes(number);
+      const multiplier = hit ? NUMBER_BET_MULTIPLIER[type] : 0;
+      const winCents = bet.amountCents * multiplier;
+      totalWinCents += winCents;
+      return {
+        type,
+        numbers: nums,
+        amountCents: bet.amountCents,
+        multiplier,
+        winCents,
+        partageRefundCents: 0,
       };
     }
     const multiplier = betMultiplier(bet, number);
     const winCents = bet.amountCents * multiplier;
-    totalWinCents += winCents;
+    let partageRefundCents = 0;
+    if (laPartage && number === 0 && SIMPLE_BET_SET.has(type)) {
+      partageRefundCents = Math.floor(bet.amountCents / 2);
+    }
+    totalWinCents += winCents + partageRefundCents;
+    totalPartageRefundCents += partageRefundCents;
     return {
-      type: bet.type,
+      type,
       ...(bet.value !== undefined ? { value: bet.value } : {}),
       amountCents: bet.amountCents,
       multiplier,
       winCents,
+      partageRefundCents,
     };
   });
-  return { number, color: colorOf(number), payouts, totalWinCents };
+  return {
+    number,
+    color: colorOf(number),
+    payouts,
+    totalWinCents,
+    partageRefundCents: totalPartageRefundCents,
+    laPartage,
+  };
 }
 
 export function drawNumber(randInt = crypto.randomInt) {
@@ -352,40 +505,49 @@ export function drawNumber(randInt = crypto.randomInt) {
 }
 
 // Simula `spins` giros apostando 1 unidad a una apuesta fija (type, value).
-export function simulateRouletteRtp({ type, value, center, digit, spins = 100_000, randInt } = {}) {
+export function simulateRouletteRtp({ type, value, numbers, center, digit, spins = 100_000, randInt, laPartage = false } = {}) {
   if (!BET_TYPES.includes(type)) throw new RangeError(`Tipo de apuesta inválido: ${JSON.stringify(type)}`);
   if (!Number.isSafeInteger(spins) || spins <= 0) throw new RangeError('spins inválido');
   const draw = randInt || (() => crypto.randomInt(37));
   const bet = {
     type,
     ...(value !== undefined ? { value } : {}),
+    ...(numbers !== undefined ? { numbers } : {}),
     ...(center !== undefined ? { center } : {}),
     ...(digit !== undefined ? { digit } : {}),
   };
   if (type === 'call' && callBetComponents(bet).length === 0) {
     throw new RangeError(`Jugada anunciada inválida: ${JSON.stringify(value)}`);
   }
+  if (NUMBER_BET_MULTIPLIER[canonicalBetType(type)] && !isValidNumbersBet(type, numbers !== undefined ? numbers : value)) {
+    throw new RangeError(`Apuesta de números inválida: ${JSON.stringify(numbers !== undefined ? numbers : value)}`);
+  }
   const perSpinCost = type === 'call' ? callBetComponentCount(bet) : 1;
+  const simpleWithPartage = laPartage && SIMPLE_BET_SET.has(type);
   let wins = 0;
   let totalWin = 0;
   for (let i = 0; i < spins; i++) {
     const n = draw(37);
     const m = betMultiplier(bet, n);
-    if (m > 0) wins++;
-    totalWin += m;
+    let spinWin = m;
+    if (simpleWithPartage && n === 0) spinWin += 0.5;
+    if (spinWin > 0) wins++;
+    totalWin += spinWin;
   }
   const totalStaked = spins * perSpinCost;
   return {
     spins,
     type,
     ...(value !== undefined ? { value } : {}),
+    ...(numbers !== undefined ? { numbers } : {}),
     ...(center !== undefined ? { center } : {}),
     ...(digit !== undefined ? { digit } : {}),
+    ...(laPartage ? { laPartage: true } : {}),
     wins,
     totalStaked,
     totalWin,
     hitRate: wins / spins,
     measuredRtp: totalWin / totalStaked,
-    theoreticalRtp: RTP,
+    theoreticalRtp: simpleWithPartage ? 36.5 / 37 : RTP,
   };
 }

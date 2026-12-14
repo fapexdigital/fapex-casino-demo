@@ -592,19 +592,48 @@ incluye en **Repetir apuesta**. La animación de la rueda frena con ángulo alea
 revela número, color, premio y desglose; el botón Repetir apuesta guarda la última apuesta en
 `sessionStorage` por jugador.
 
+### Apuestas internas del paño, La Partage y consola
+
+Además de las apuestas clásicas, el motor acepta **apuestas internas** con `{ type, numbers: [...], amountCents }`
+(también `value: [...]`): `split`/caballo (2 números adyacentes, incluidos 0-1, 0-2, 0-3), `street`/calle
+(los 12 tercios verticales + 0-1-2 y 0-2-3), `corner`/esquina (las 22 intersecciones + 0-1-2-3) y `line`/six-line
+(1-6, 7-12, …, 31-36). El server valida que la combinación exista en el paño (60 splits, 14 calles, 23 esquinas,
+6 líneas) y paga 17:1 (×18), 11:1 (×12), 8:1 (×9) y 5:1 (×6) respectivamente; todas dan RTP 36/37 = 97,297 %.
+En la UI las zonas son puntos dorados clicables sobre la grilla y los combos con 0 están en la fila `Cab 0-1…`.
+
+**La Partage (ruleta francesa):** toggle `laPartage: true` en `POST /api/ruleta/spin` (por defecto `false`).
+Si sale **0**, las chances simples (`red`, `black`, `even`, `odd`, `low`, `high`) devuelven el 50% de lo
+apostado (`partageRefundCents` en cada payout y total; se acredita junto con los premios y suma en
+`totalWinCents`). El resto pierde normal. RTP de simples: **36,5/37 = 98,65 %**; general 97,30 %.
+El panel muestra ``0 · La Partage: devuelve …``.
+
+**Controles y vistas de `/ruleta`:** consola con rueda SVG grande arriba, paño verde o **vista pista/racetrack**
+(óvalo con los 37 números en orden real de la rueda empezando en 10, zonas centrales Tier/Orphelins/Voisins
+Du Zero y chips abajo bajo el título VECINOS). Toggle **Paño | Pista** conserva las apuestas; indicador
+**COBERTURA** (% de números distintos cubiertos sobre 37) y recuadro de límites (MIN $0,10 · MAX $50,00 ·
+MAX MESA $1.000,00) visibles en ambas vistas. Herramientas: **Deshacer**, **Borrar**, **Repetir**,
+**Giro rápido** (~0,8 s), **Pantalla completa**, **La Partage** y panel **Jugadas** (incluye neighbors/final).
+Los últimos números se ven en el historialito superior derecho; la tabla de pagos, probabilidades,
+calientes/fríos y últimos giros están debajo del escenario en `<details>` **Más información** (cerrado por
+defecto). La rueda frena con ángulo aleatorio y recién ahí revela resultado/sector/desglose; el panel
+se limpia durante el giro. Estilos propios sin CDN: fieltro verde, aro metálico, fichas circulares, animaciones
+de ficha/confeti y responsive (sin scroll de juego en 1366×650, 1440×780 y 1920×900; móvil con paño/pista
+scrolleable horizontalmente sin scroll horizontal de página).
+
 ### Endpoint y circuito de plata
 
-`POST /api/ruleta/spin` con `{ bets: [...] }` (sesión obligatoria):
+`POST /api/ruleta/spin` con `{ bets: [...], laPartage?: boolean }` (sesión obligatoria):
 
 1. Valida las fichas y suma el total. Un solo `POST /api/wallet/bet` firmado por el total
    (`transaction_id` y `round_id` `rul-…`, `game: 'ruleta'`).
-2. Sortea el número con `crypto.randomInt(37)`, evalúa cada ficha con `evaluateBets()` y suma premios.
-3. Si hay premio, un solo `POST /api/wallet/win` firmado por el total ganado (`rul-w-…`). Si el `win`
+2. Sortea el número con `crypto.randomInt(37)`, evalúa cada ficha con `evaluateBets(bets, number, { laPartage })`
+   y suma premios/reembolsos.
+3. Si hay premio o reembolso, un solo `POST /api/wallet/win` firmado por el total (`rul-w-…`). Si el `win`
    falla, hace `POST /api/wallet/rollback` firmado (`rul-r-…`) y devuelve `SPIN_ABORTED` (500) con el
    saldo devuelto; el giro no queda huérfano.
 4. Guarda el giro en `roulette_spins` (`player_id, number, color, total_bet, total_win, bets_json,
    bet_tx_id, win_tx_id, created_at`) y responde
-   `{ number, color, payouts, totalWinCents, bets, betCents, balanceCents, transactionId, roundId }`.
+   `{ number, color, payouts, totalWinCents, partageRefundCents, laPartage, bets, betCents, balanceCents, transactionId, roundId }`.
 
 `GET /api/ruleta/history` devuelve los últimos 10 giros (`spins: [{ number, color, totalBetCents,
 totalWinCents, at }]`). La verificación está en `tests/ruleta.test.mjs` (RTP puro, giro con premio,
@@ -616,7 +645,7 @@ hace fallar el `win` para probar el rollback.
 ## 12. Cómo probarlo
 
 ```bash
-# todos los tests (39: incluye 8 de Ruleta con jugadas anunciadas)
+# todos los tests (42: incluye 11 de Ruleta con call bets, apuestas internas y La Partage)
 node --test tests/
 
 # solo los tests del motor

@@ -41,9 +41,11 @@ import {
   MIN_CHIP_CENTS as RULETA_MIN_CHIP,
   MAX_CHIP_CENTS as RULETA_MAX_CHIP,
   MAX_BETS as RULETA_MAX_BETS,
+  MAX_TOTAL_CENTS as RULETA_MAX_TOTAL,
   BET_TYPES as RULETA_BET_TYPES,
   CALL_BET_TYPES as RULETA_CALL_TYPES,
   CALL_BET_DEFS as RULETA_CALL_DEFS,
+  NUMBER_BET_COMBOS as RULETA_NUMBER_BET_COMBOS,
   WHEEL_ORDER as RULETA_WHEEL_ORDER,
   RED_NUMBERS as RULETA_RED_NUMBERS,
   colorOf as rouletteColorOf,
@@ -430,6 +432,9 @@ const ICON_PATHS = {
   download: '<path d="M12 4v11"/><path d="m7.5 11 4.5 4.5 4.5-4.5"/><path d="M5 20h14"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/>',
   repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+  trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5M14 11v5"/>',
+  fullscreen: '<path d="M8 3H3v5"/><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M16 21h5v-5"/>',
   freeze: '<path d="M12 2v20M4 6l16 12M20 6 4 18"/><path d="m9 4 3 3 3-3M9 20l3-3 3 3"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
@@ -572,7 +577,7 @@ function layout({ title, user, body, bare = false, active = '' }) {
   <meta name="theme-color" content="#0A0E17" />
   <title>${esc(title)} · ${esc(BRAND.name)} — ${esc(BRAND.tagline)}</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/public/styles.css?v=6" />
+  <link rel="stylesheet" href="/public/styles.css?v=7" />
 </head>
 <body${bare ? ' class="is-bare"' : ''}>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -3634,6 +3639,8 @@ function pageRuleta(user) {
   const redsJson = JSON.stringify(RULETA_RED_NUMBERS).replaceAll('<', '\\u003c');
   const callDefsJson = JSON.stringify(RULETA_CALL_DEFS).replaceAll('<', '\\u003c');
   const callTypesJson = JSON.stringify(RULETA_CALL_TYPES).replaceAll('<', '\\u003c');
+  const numberCombosJson = JSON.stringify(RULETA_NUMBER_BET_COMBOS).replaceAll('<', '\\u003c');
+  const rtpPartagePct = `${((36.5 / 37) * 100).toFixed(2).replace('.', ',')} %`;
   const callStaticBtns = [
     ['voisins', 'Vecinos del 0'],
     ['tiers', 'Tercios'],
@@ -3646,6 +3653,8 @@ function pageRuleta(user) {
   const digitOptions = Array.from({ length: 10 }, (_, d) => `<option value="${d}">${d}</option>`).join('');
   const rtpPct = `${(RULETA_RTP * 100).toFixed(2).replace('.', ',')} %`;
   const chipMoney = (cents) => `$${(cents / 100).toFixed(2).replace('.', ',')}`;
+  const limitMoney = (cents) => '$' + new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(cents / 100);
+  const limitsLine = `MIN ${limitMoney(RULETA_MIN_CHIP)} · MAX ${limitMoney(RULETA_MAX_CHIP)} · MAX MESA ${limitMoney(RULETA_MAX_TOTAL)}`;
 
   const cellClass = (n) =>
     n === 0 ? 'is-green' : RULETA_RED_NUMBERS.includes(n) ? 'is-red' : 'is-black';
@@ -3701,6 +3710,10 @@ function pageRuleta(user) {
 
   const payRows = [
     ['Pleno (1 número)', '35:1', '×36', '1'],
+    ['Caballo / split', '17:1', '×18', '2'],
+    ['Calle / street', '11:1', '×12', '3'],
+    ['Esquina / corner', '8:1', '×9', '4'],
+    ['Línea / six-line', '5:1', '×6', '6'],
     ['Rojo / Negro', '1:1', '×2', '18'],
     ['Par / Impar', '1:1', '×2', '18'],
     ['Falta / Pasa', '1:1', '×2', '18'],
@@ -3714,127 +3727,168 @@ function pageRuleta(user) {
     .join('');
 
   const body = `
-  <section class="casino-head own-head">
-    <div class="casino-head-left">
-      <a class="btn btn-ghost btn-sm" href="/">${icon('arrow-left')} Volver al lobby</a>
-      <div class="casino-title">
-        <h1>${escapeHtml(RULETA_GAME_NAME)}</h1>
-        <p class="casino-badges">
-          <span class="badge badge-provider">${icon('roulette')} Demo Studio (propio)</span>
-          <span class="chip">37 números · un solo cero</span>
-          <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
-        </p>
-      </div>
-    </div>
-    <div class="casino-head-right">
-      <div class="balance-pill balance-pill-lg" title="Saldo real de tu billetera">
-        ${icon('wallet', 'balance-ico')}
-        <span class="balance-label">Saldo real</span>
-        <strong id="game-balance" class="num" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
-      </div>
-      <span class="badge18">+18</span>
-    </div>
-  </section>
-
-  <div class="own-banner" role="note">
-    ${icon('shield')}
-    <div>
-      <strong>Juego propio. Este SÍ usa tu saldo real de la demo.</strong>
-      <span class="own-banner-meta">Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</span>
-    </div>
-  </div>
-
-  <div class="own-layout">
-    <section class="card own-stage rlt-stage">
-      <div class="rlt-top">
-        <div class="rlt-wheel-wrap" aria-hidden="true">
-          <span class="rlt-wheel-pointer"></span>
-          <div class="rlt-wheel-orbit" id="rlt-wheel-orbit"><span class="rlt-ball" id="rlt-ball"></span></div>
-          <svg id="rlt-wheel" class="rlt-wheel" viewBox="0 0 440 440" role="img" aria-label="Rueda de la ruleta europea"></svg>
-          <span class="rlt-wheel-hub">${icon('roulette')}</span>
-        </div>
+  <section class="rlt-console" id="rlt-stage">
+    <div class="rlt-sr-only">Juego propio. Este SÍ usa tu saldo real de la demo. Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</div>
+    <div class="rlt-console-top">
+      <div class="rlt-side-left">
         <div class="rlt-readout">
           <span class="own-result-label">${icon('trophy')} Último resultado</span>
           <div class="rlt-result-ball" id="rlt-result-ball" data-color="none" aria-live="polite">—</div>
-          <div class="own-result" id="rlt-result" role="status" aria-live="polite">Elegí tus fichas y girá.</div>
           <div class="rlt-breakdown" id="rlt-result-breakdown" hidden></div>
           <div class="rlt-totals">
-            <div class="rlt-total"><span>Total apostado</span><strong id="rlt-total-bet" class="num">$0,00</strong></div>
             <div class="rlt-total"><span>Último premio</span><strong id="rlt-last-win" class="num">$0,00</strong></div>
           </div>
-          <div class="alert alert-error own-error rlt-error" id="rlt-error" role="alert" hidden></div>
+          <div class="rlt-confetti" id="rlt-confetti" aria-hidden="true"></div>
         </div>
       </div>
 
-      <form class="rlt-controls" id="rlt-form" novalidate>
-        <div class="own-quick-wrap">
-          <span class="filter-label">Valor de la ficha</span>
-          <div class="rlt-chips" id="rlt-chips" role="group" aria-label="Valor de la ficha">${chipBtns}</div>
+      <div class="rlt-wheel-wrap" aria-hidden="true">
+        <span class="rlt-wheel-pointer"></span>
+        <div class="rlt-wheel-orbit" id="rlt-wheel-orbit"><span class="rlt-ball" id="rlt-ball"></span></div>
+        <svg id="rlt-wheel" class="rlt-wheel" viewBox="0 0 440 440" role="img" aria-label="Rueda de la ruleta europea"></svg>
+        <span class="rlt-wheel-hub">${icon('roulette')}</span>
+      </div>
+
+      <aside class="rlt-history-box" aria-label="Historial de últimos números">
+        <div class="rlt-history-head"><span>Historial</span><span class="muted small" id="rlt-history-count">0 de 10</span></div>
+        <div class="rlt-recent" id="rlt-recent"><span class="muted small">Sin giros.</span></div>
+      </aside>
+    </div>
+
+    <div class="rlt-view-bar">
+      <div class="rlt-view-toggle" role="group" aria-label="Vista de la mesa">
+        <button type="button" class="rlt-view-btn is-active" data-view="felt" aria-pressed="true">Paño</button>
+        <button type="button" class="rlt-view-btn" data-view="track" aria-pressed="false">Pista</button>
+      </div>
+      <div class="rlt-coverage" id="rlt-coverage" title="0 de 37 números cubiertos">COBERTURA: 0%</div>
+      <div class="rlt-limits-box" title="Límites de la mesa">${limitsLine}</div>
+    </div>
+
+    <form class="rlt-console-board" id="rlt-form" novalidate>
+      <div class="rlt-chips-col">
+        <span class="filter-label">Ficha</span>
+        <div class="rlt-chips" id="rlt-chips" role="group" aria-label="Valor de la ficha">${chipBtns}</div>
+      </div>
+
+      <div class="rlt-felt-wrap">
+        <div class="rlt-scroll">
+          <div class="rlt-board" id="rlt-board" aria-label="Mesa de apuestas de ruleta europea">
+            <div class="rlt-board-main">
+              <button type="button" class="rlt-cell rlt-zero is-green" data-bet-type="straight" data-bet-value="0"
+                      title="Pleno al 0 (verde) · paga 35:1 · clic para sumar ficha, clic derecho para quitar"
+                      aria-label="Pleno al 0"><span class="rlt-num-label">0</span><span class="rlt-stack" aria-hidden="true"></span></button>
+              <div class="rlt-grid" id="rlt-grid">${gridRows}<div class="rlt-zones-layer" id="rlt-zones-layer" aria-hidden="true"></div></div>
+            </div>
+            <div class="rlt-zero-combos" id="rlt-zero-combos" aria-label="Caballos, calles y esquina con el 0"></div>
+            <div class="rlt-dozens">${dozensHtml}</div>
+            <div class="rlt-outside">${outsideHtml}</div>
+            <div class="rlt-racetrack" id="rlt-racetrack" aria-label="Vista pista: números en el orden de la rueda">
+              <div class="rlt-racetrack-oval" id="rlt-racetrack-oval">
+                <svg class="rlt-track-rail" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true">
+                  <rect x="8" y="8" width="984" height="284" rx="142" fill="rgba(3,18,11,0.5)" stroke="rgba(245,196,81,0.52)" stroke-width="5"/>
+                  <rect x="38" y="38" width="924" height="224" rx="112" fill="none" stroke="rgba(245,196,81,0.24)" stroke-width="2"/>
+                  <rect x="68" y="66" width="864" height="168" rx="84" fill="rgba(8,40,26,0.55)" stroke="rgba(0,0,0,0.45)" stroke-width="3"/>
+                </svg>
+                <div class="rlt-racetrack-center">
+                  <button type="button" class="rlt-track-call" data-call="tiers" title="Tercios del cilindro · 6 fichas">TIER <em>6 fichas</em></button>
+                  <button type="button" class="rlt-track-call" data-call="orphelins" title="Huérfanos · 5 fichas">ORPHELINS <em>5 fichas</em></button>
+                  <button type="button" class="rlt-track-call" data-call="voisins" title="Vecinos del 0 · 9 fichas">VOISINS DU ZERO <em>9 fichas</em></button>
+                </div>
+              </div>
+              <div class="rlt-track-footer">
+                <span class="rlt-track-title">VECINOS</span>
+                <div class="rlt-track-chips" id="rlt-track-chips" role="group" aria-label="Valor de la ficha en la vista pista">${chipBtns}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rlt-spin-col">
+        <button class="rlt-spin-btn" id="rlt-spin" type="submit" aria-label="Girar la ruleta">
+          <span class="rlt-spin-label">GIRAR</span>
+        </button>
+      </div>
+    </form>
+
+    <div class="rlt-bottom-bar">
+      <div class="rlt-balance-box">
+        <span class="rlt-bar-label">TU SALDO</span>
+        <strong id="game-balance" class="num rlt-bar-value" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
+      </div>
+      <div class="rlt-status-box">
+        <div class="own-result rlt-bottom-status" id="rlt-result" role="status" aria-live="polite">Elegí tus fichas y girá.</div>
+        <div class="alert alert-error own-error rlt-error" id="rlt-error" role="alert" hidden></div>
+      </div>
+      <div class="rlt-total-box">
+        <span class="rlt-bar-label">TOTAL APOSTADO</span>
+        <strong id="rlt-total-bet" class="num rlt-bar-value">$0,00</strong>
+      </div>
+    </div>
+
+    <div class="rlt-tools">
+      <div class="rlt-toolbar">
+        <div class="rlt-toggles">
+          <label class="rlt-switch" title="Reduce la animación del giro a ~0,8 s sin cambiar el resultado">
+            <input type="checkbox" id="rlt-quick"><span class="rlt-switch-track" aria-hidden="true"></span><span>Giro rápido</span>
+          </label>
+          <label class="rlt-switch" title="Ruleta francesa: si sale 0, las chances simples devuelven el 50% de lo apostado">
+            <input type="checkbox" id="rlt-partage"><span class="rlt-switch-track" aria-hidden="true"></span><span>La Partage</span>
+          </label>
         </div>
         <div class="rlt-actions">
-          <button class="btn btn-primary btn-spin" id="rlt-spin" type="submit">GIRAR</button>
-          <button class="btn btn-ghost rlt-repeat" id="rlt-repeat" type="button" disabled title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir apuesta</button>
-          <button class="btn btn-ghost rlt-clear" id="rlt-clear" type="button">${icon('refresh')} Limpiar apuestas</button>
+          <button class="btn btn-ghost btn-sm rlt-repeat" id="rlt-repeat" type="button" disabled title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir</button>
+          <button class="btn btn-ghost btn-sm rlt-undo" id="rlt-undo" type="button" disabled title="Quita la última ficha o jugada agregada">${icon('undo')} Deshacer</button>
+          <button class="btn btn-ghost btn-sm rlt-clear" id="rlt-clear" type="button" title="Quita todas las fichas y jugadas activas">${icon('trash')} Borrar</button>
+          <button class="btn btn-ghost btn-sm rlt-fullscreen" id="rlt-fullscreen" type="button">${icon('fullscreen')} Pantalla completa</button>
         </div>
-      </form>
+        <div class="rlt-tabs" role="tablist" aria-label="Herramientas de la ruleta">
+          <button type="button" class="rlt-tab" data-panel="calls" aria-expanded="false">Jugadas</button>
+        </div>
+        <span class="rlt-rtp-info" id="rlt-rtp-info">RTP ${rtpPct} % · con La Partage: ${rtpPartagePct} % en simples</span>
+      </div>
 
-      <div class="rlt-calls" id="rlt-calls">
-        <div class="rlt-calls-head">
-          <span class="filter-label">Jugadas</span>
-          <span class="muted small">Jugadas anunciadas · se agregan con la ficha seleccionada como unidad</span>
-        </div>
-        <div class="rlt-call-btns" id="rlt-call-btns">
-          ${callStaticBtns}
-          <span class="rlt-call-pair">
-            <select class="rlt-call-select" id="rlt-call-center" aria-label="Número centro para Vecinos">${centerOptions}</select>
-            <button type="button" class="rlt-call-btn" id="rlt-call-neighbors" data-call="neighbors"><span>Vecinos de 0</span> <em>5 fichas</em></button>
-          </span>
-          <span class="rlt-call-pair">
-            <select class="rlt-call-select" id="rlt-call-digit" aria-label="Dígito para Final">${digitOptions}</select>
-            <button type="button" class="rlt-call-btn" id="rlt-call-final" data-call="final"><span>Final 0</span> <em>4 fichas</em></button>
-          </span>
-        </div>
-        <p class="rlt-call-desc" id="rlt-call-desc">Pasá el mouse o tocá una jugada para ver los números que cubre y su composición.</p>
-        <div class="rlt-calls-active-wrap">
-          <div class="filter-label">Jugadas activas</div>
-          <ul class="rlt-calls-active" id="rlt-calls-active">
-            <li class="muted small own-history-empty">Todavía no agregaste jugadas anunciadas.</li>
-          </ul>
+      <div class="rlt-tool-panel" id="rlt-panel-calls" data-panel="calls" hidden>
+        <div class="rlt-panel-head"><strong>Jugadas anunciadas</strong><button type="button" class="rlt-panel-close" data-close-panel aria-label="Cerrar panel">×</button></div>
+        <div class="rlt-calls" id="rlt-calls">
+          <div class="rlt-calls-head">
+            <span class="filter-label">Jugadas</span>
+            <span class="muted small">Se agregan con la ficha seleccionada como unidad</span>
+          </div>
+          <div class="rlt-call-btns" id="rlt-call-btns">
+            ${callStaticBtns}
+            <span class="rlt-call-pair">
+              <select class="rlt-call-select" id="rlt-call-center" aria-label="Número centro para Vecinos">${centerOptions}</select>
+              <button type="button" class="rlt-call-btn" id="rlt-call-neighbors" data-call="neighbors"><span>Vecinos de 0</span> <em>5 fichas</em></button>
+            </span>
+            <span class="rlt-call-pair">
+              <select class="rlt-call-select" id="rlt-call-digit" aria-label="Dígito para Final">${digitOptions}</select>
+              <button type="button" class="rlt-call-btn" id="rlt-call-final" data-call="final"><span>Final 0</span> <em>4 fichas</em></button>
+            </span>
+          </div>
+          <p class="rlt-call-desc" id="rlt-call-desc">Pasá el mouse o tocá una jugada para ver los números que cubre y su composición.</p>
+          <div class="rlt-calls-active-wrap">
+            <div class="filter-label">Jugadas activas</div>
+            <ul class="rlt-calls-active" id="rlt-calls-active">
+              <li class="muted small own-history-empty">Todavía no agregaste jugadas anunciadas.</li>
+            </ul>
+          </div>
         </div>
       </div>
 
-      <div class="rlt-scroll">
-        <div class="rlt-board" id="rlt-board" aria-label="Mesa de apuestas de ruleta europea">
-          <button type="button" class="rlt-cell rlt-zero is-green" data-bet-type="straight" data-bet-value="0"
-                  title="Pleno al 0 (verde) · paga 35:1 · clic para sumar ficha, clic derecho para quitar"
-                  aria-label="Pleno al 0"><span class="rlt-num-label">0</span><span class="rlt-stack" aria-hidden="true"></span></button>
-          <div class="rlt-grid">${gridRows}</div>
-          <div class="rlt-dozens">${dozensHtml}</div>
-          <div class="rlt-outside">${outsideHtml}</div>
-        </div>
-      </div>
-      <p class="fineprint center">
-        Clic izquierdo suma una ficha del valor seleccionado · clic derecho quita la última ficha de esa casilla.
-        El 0 es verde y no paga chances simples (rojo/negro, par/impar, falta/pasa).
-        El cliente solo manda las fichas: el número lo sortea el servidor con <code>crypto.randomInt(37)</code>.
-      </p>
-    </section>
+    </div>
+  </section>
 
-    <aside class="own-side">
-      <div class="card own-history-card">
-        <div class="section-head tight">
-          <h2>${icon('clock')} Últimos 10 giros</h2>
-          <span class="muted small" id="rlt-history-count">0 de 10</span>
-        </div>
-        <ul class="own-history" id="rlt-history">
-          <li class="muted small own-history-empty">Todavía no giraste en esta sesión.</li>
-        </ul>
-      </div>
-
-      <div class="card">
+  <details class="rlt-more" id="rlt-more">
+    <summary>
+      <span>Más información · Pagos y estadísticas</span>
+      <em>Tabla de pagos, probabilidades, calientes/fríos y últimos giros</em>
+    </summary>
+    <div class="rlt-more-grid">
+      <section class="rlt-more-card">
         <div class="section-head tight">
           <h2>Tabla de pagos</h2>
-          <span class="muted small">RTP ${rtpPct} %</span>
+          <span class="muted small" id="rlt-pay-rtp">RTP ${rtpPct} %</span>
         </div>
         <div class="table-scroll">
           <table class="table own-paytable">
@@ -3844,27 +3898,88 @@ function pageRuleta(user) {
         </div>
         <p class="fineprint">
           Ruleta europea de 37 números (0-36): un solo cero. Pago total = apuesta × multiplicador (incluye la apuesta).
-          RTP teórico 36/37 = ${rtpPct} % en todas las apuestas. El 0 es verde.
+          RTP teórico 36/37 = ${rtpPct} % · con La Partage, las chances simples pagan 98,65 % (36,5/37). El 0 es verde.
         </p>
-      </div>
-    </aside>
-  </div>
+      </section>
 
+      <section class="rlt-more-card">
+        <div class="section-head tight">
+          <h2>Pagos y probabilidades</h2>
+        </div>
+        <table class="rlt-prob-table">
+          <thead><tr><th>Apuesta</th><th class="num">Paga</th><th class="num">Prob.</th></tr></thead>
+          <tbody>
+            <tr><td>Pleno</td><td class="num">35:1</td><td class="num">2,70 %</td></tr>
+            <tr><td>Caballo</td><td class="num">17:1</td><td class="num">5,41 %</td></tr>
+            <tr><td>Calle</td><td class="num">11:1</td><td class="num">8,11 %</td></tr>
+            <tr><td>Esquina</td><td class="num">8:1</td><td class="num">10,81 %</td></tr>
+            <tr><td>Línea</td><td class="num">5:1</td><td class="num">16,22 %</td></tr>
+            <tr><td>Docena / Columna</td><td class="num">2:1</td><td class="num">32,43 %</td></tr>
+            <tr><td>Chance simple</td><td class="num">1:1</td><td class="num">48,65 %</td></tr>
+          </tbody>
+        </table>
+        <p class="fineprint">
+          RTP 97,30 % general · chances simples 98,65 % con La Partage activo.
+          <strong>Jugadas anunciadas:</strong> Vecinos del 0 (9 fichas), Tercios (6), Huérfanos (5), Juego del 0 (4),
+          Vecinos de un número (5 plenos) y Finales (3 o 4 plenos). Se apuestan con la ficha seleccionada como unidad.
+        </p>
+      </section>
+
+      <section class="rlt-more-card rlt-stats-block">
+        <div class="section-head tight">
+          <h2>Estadísticas de la sesión</h2>
+        </div>
+        <div class="rlt-stats-label">Calientes</div>
+        <div class="rlt-temp" id="rlt-hot"><span class="muted small">—</span></div>
+        <div class="rlt-stats-label">Fríos</div>
+        <div class="rlt-temp" id="rlt-cold"><span class="muted small">—</span></div>
+        <div class="rlt-history-block">
+          <div class="rlt-stats-label">Últimos giros</div>
+          <ul class="own-history" id="rlt-history">
+            <li class="muted small own-history-empty">Todavía no giraste en esta sesión.</li>
+          </ul>
+        </div>
+      </section>
+    </div>
+  </details>
 <script>
 (function () {
+  document.body.classList.add('rlt-page');
   var CFG = ${cfgJson};
   var WHEEL_ORDER = ${wheelJson};
   var REDS = ${redsJson};
   var CALL_STATIC = ${callDefsJson};
   var CALL_TYPES = ${callTypesJson};
+  var NUMBER_COMBOS = ${numberCombosJson};
+  var TRACK_ORDER = [10, 5, 24, 16, 33, 1, 20, 14, 31, 9, 22, 18, 29, 7, 28, 12, 35, 3, 26, 0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36, 11, 30, 8, 23];
+  var RTP_LABEL = '${rtpPct}';
+  var RTP_PARTAGE_LABEL = '${rtpPartagePct}';
   var STEP = 360 / WHEEL_ORDER.length;
   var SPIN_MS = 2600;
+  var QUICK_SPIN_MS = 800;
 
   var board = document.getElementById('rlt-board');
   var form = document.getElementById('rlt-form');
   var spinBtn = document.getElementById('rlt-spin');
   var clearBtn = document.getElementById('rlt-clear');
+  var undoBtn = document.getElementById('rlt-undo');
   var repeatBtn = document.getElementById('rlt-repeat');
+  var quickToggle = document.getElementById('rlt-quick');
+  var partageToggle = document.getElementById('rlt-partage');
+  var rtpInfoEl = document.getElementById('rlt-rtp-info');
+  var fullBtn = document.getElementById('rlt-fullscreen');
+  var stageEl = document.getElementById('rlt-stage');
+  var gridEl = document.getElementById('rlt-grid');
+  var zonesLayer = document.getElementById('rlt-zones-layer');
+  var zeroCombosEl = document.getElementById('rlt-zero-combos');
+  var recentEl = document.getElementById('rlt-recent');
+  var hotEl = document.getElementById('rlt-hot');
+  var coldEl = document.getElementById('rlt-cold');
+  var confettiEl = document.getElementById('rlt-confetti');
+  var coverageEl = document.getElementById('rlt-coverage');
+  var viewBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-view-btn'));
+  var trackOval = document.getElementById('rlt-racetrack-oval');
+  var trackCallBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-track-call'));
   var errorEl = document.getElementById('rlt-error');
   var resultEl = document.getElementById('rlt-result');
   var resultBall = document.getElementById('rlt-result-ball');
@@ -3892,11 +4007,19 @@ function pageRuleta(user) {
   if (balanceEls.length && balanceEls[0].dataset.balanceCents !== undefined) {
     balanceCents = Number(balanceEls[0].dataset.balanceCents);
   }
-  var bets = []; // { type, value?, amountCents } — una entrada por ficha puesta
+  var bets = []; // { type, value?/numbers?, amountCents } — una entrada por ficha puesta
   var spinning = false;
   var history = [];
+  var recentSpins = [];
   var wheelRotation = 0;
   var ballRotation = 0;
+  var quickSpin = false;
+  var laPartage = false;
+  var tableView = 'felt';
+  var comboButtons = []; // { btn, type, numbers, fixed }
+  var NUMBET_LABEL = { split: 'Caballo', street: 'Calle', corner: 'Esquina', line: 'Línea' };
+  var NUMBET_ODDS = { split: '17:1', street: '11:1', corner: '8:1', line: '5:1' };
+  var NUMBET_KIND = { split: 'Caballo', street: 'Calle', corner: 'Esquina', line: 'Línea' };
 
   /* ---------- Última apuesta (memoria + sessionStorage por jugador) ---------- */
 
@@ -3928,6 +4051,15 @@ function pageRuleta(user) {
         if (!callCost) return null;
         total += callCost;
         out.push(call);
+        continue;
+      }
+      if (NUMBET_LABEL[type]) {
+        var rawNums = item.numbers !== undefined ? item.numbers : item.value;
+        if (!Array.isArray(rawNums)) return null;
+        var nums = rawNums.slice().sort(function (a, b) { return a - b; });
+        if (!isValidCombo(type, nums)) return null;
+        total += amount;
+        out.push({ type: type, numbers: nums, amountCents: amount });
         continue;
       }
       if (BET_TYPES.indexOf(type) === -1) return null;
@@ -3972,6 +4104,7 @@ function pageRuleta(user) {
     return list.map(function (b) {
       var copy = { type: b.type, amountCents: b.amountCents };
       if (b.value !== undefined) copy.value = b.value;
+      if (b.numbers !== undefined) copy.numbers = b.numbers.slice();
       if (b.center !== undefined) copy.center = b.center;
       if (b.digit !== undefined) copy.digit = b.digit;
       return copy;
@@ -4048,11 +4181,47 @@ function pageRuleta(user) {
       ' A' + rIn + ' ' + rIn + ' 0 ' + large + ' 0 ' + p3[0].toFixed(2) + ' ' + p3[1].toFixed(2) + ' Z';
   }
 
+  function svgGradient(id, tag, attrs, stops) {
+    var g = svgEl(tag, Object.assign({ id: id }, attrs));
+    stops.forEach(function (s) {
+      g.appendChild(svgEl('stop', { offset: s[0], 'stop-color': s[1], 'stop-opacity': s[2] === undefined ? 1 : s[2] }));
+    });
+    return g;
+  }
+
   function buildWheel() {
     if (!wheelEl) return;
     while (wheelEl.firstChild) wheelEl.removeChild(wheelEl.firstChild);
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 214, fill: '#0b111d', stroke: 'rgba(245, 196, 81, 0.55)', 'stroke-width': 3 }));
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 204, fill: '#131d31', stroke: '#1b2740', 'stroke-width': 4 }));
+    var defs = svgEl('defs', {});
+    defs.appendChild(svgGradient('rltRim', 'radialGradient', { cx: '35%', cy: '28%', r: '78%' }, [
+      ['0%', '#fff3c4'], ['22%', '#f0c96a'], ['48%', '#9a6b1f'], ['72%', '#5b3d12'], ['100%', '#e6bd64']
+    ]));
+    defs.appendChild(svgGradient('rltWell', 'radialGradient', { cx: '50%', cy: '42%', r: '62%' }, [
+      ['0%', '#2a1810'], ['55%', '#120b08'], ['100%', '#050302']
+    ]));
+    defs.appendChild(svgGradient('rltHub', 'radialGradient', { cx: '38%', cy: '30%', r: '75%' }, [
+      ['0%', '#fff0b8'], ['35%', '#d8a843'], ['70%', '#7a5217'], ['100%', '#2b1a06']
+    ]));
+    defs.appendChild(svgGradient('rltHubInner', 'radialGradient', { cx: '40%', cy: '32%', r: '78%' }, [
+      ['0%', '#3a2a1c'], ['55%', '#1a120c'], ['100%', '#070504']
+    ]));
+    defs.appendChild(svgGradient('rltSheen', 'radialGradient', { cx: '32%', cy: '18%', r: '72%' }, [
+      ['0%', '#ffffff', 0.28], ['35%', '#ffffff', 0.06], ['100%', '#ffffff', 0]
+    ]));
+    wheelEl.appendChild(defs);
+
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 216, fill: 'url(#rltRim)', stroke: '#3a270b', 'stroke-width': 1.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 210, fill: 'url(#rltWell)', stroke: 'rgba(0,0,0,0.75)', 'stroke-width': 2 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 203, fill: 'none', stroke: 'url(#rltRim)', 'stroke-width': 4 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 199, fill: 'none', stroke: 'rgba(245,196,81,0.35)', 'stroke-width': 1 }));
+    for (var s = 0; s < 72; s++) {
+      var sp = polar(220, 220, 208.5, s * 5);
+      wheelEl.appendChild(svgEl('circle', {
+        cx: sp[0].toFixed(2), cy: sp[1].toFixed(2), r: 1.5,
+        fill: s % 2 === 0 ? '#ffe7a3' : '#8a6424',
+        opacity: s % 2 === 0 ? 0.85 : 0.6
+      }));
+    }
     for (var i = 0; i < WHEEL_ORDER.length; i++) {
       var num = WHEEL_ORDER[i];
       var center = i * STEP;
@@ -4061,14 +4230,17 @@ function pageRuleta(user) {
         'data-number': String(num),
         d: annularSector(220, 220, 68, 198, center - STEP / 2, center + STEP / 2),
         fill: sectorColor(num),
-        stroke: '#0a0e17',
-        'stroke-width': 1.4
+        stroke: '#070a10',
+        'stroke-width': 1.2
       }));
       var pos = polar(220, 220, 158, center);
       var txt = svgEl('text', {
         x: pos[0].toFixed(2),
         y: pos[1].toFixed(2),
         fill: '#ffffff',
+        stroke: 'rgba(0,0,0,0.55)',
+        'stroke-width': 2.2,
+        'paint-order': 'stroke',
         'font-size': 15,
         'font-weight': 800,
         'font-family': 'Segoe UI, system-ui, sans-serif',
@@ -4079,9 +4251,23 @@ function pageRuleta(user) {
       txt.textContent = String(num);
       wheelEl.appendChild(txt);
     }
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 70, fill: '#111827', stroke: 'rgba(245, 196, 81, 0.65)', 'stroke-width': 3 }));
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 54, fill: 'none', stroke: 'rgba(148, 163, 184, 0.28)', 'stroke-width': 1.5 }));
-    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 202, fill: 'none', stroke: 'rgba(255, 255, 255, 0.1)', 'stroke-width': 1.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 198, fill: 'none', stroke: 'rgba(0,0,0,0.7)', 'stroke-width': 2.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 193, fill: 'none', stroke: 'rgba(245,196,81,0.22)', 'stroke-width': 1 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 72, fill: 'url(#rltHub)', stroke: '#2b1a06', 'stroke-width': 2 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 64, fill: 'url(#rltHubInner)', stroke: 'rgba(255,231,163,0.55)', 'stroke-width': 1.5 }));
+    for (var sp2 = 0; sp2 < 8; sp2++) {
+      var a = sp2 * 45;
+      var p1 = polar(220, 220, 63, a);
+      var p2 = polar(220, 220, 27, a);
+      wheelEl.appendChild(svgEl('line', {
+        x1: p1[0].toFixed(2), y1: p1[1].toFixed(2), x2: p2[0].toFixed(2), y2: p2[1].toFixed(2),
+        stroke: 'rgba(245,196,81,0.24)', 'stroke-width': 1.2
+      }));
+    }
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 24, fill: 'url(#rltHub)', stroke: '#3a270b', 'stroke-width': 1.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 14, fill: '#1a120b', stroke: 'rgba(255,231,163,0.5)', 'stroke-width': 1 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 5, fill: '#f5c451' }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 209, fill: 'url(#rltSheen)', 'pointer-events': 'none' }));
   }
 
   function applyRotations(w, b) {
@@ -4108,10 +4294,12 @@ function pageRuleta(user) {
     var rafId = null;
     var resolveDone;
     var done = new Promise(function (resolve) { resolveDone = resolve; });
+    var spinMs = quickSpin ? QUICK_SPIN_MS : SPIN_MS;
+    var minSettleMs = quickSpin ? 220 : 700;
     // La pelotita gira antihoraria (6-9 vueltas) y la rueda horaria (2-4).
     // Las velocidades (grados/segundo) se eligen acordes para empalmar sin
     // saltos con el frenado.
-    var spinSeconds = SPIN_MS / 1000;
+    var spinSeconds = spinMs / 1000;
     var wheelSpeed = ((2 + Math.random() * 1.2) * 360 * 3) / spinSeconds;
     var ballSpeed = -((6 + Math.random() * 1.5) * 360 * 3) / spinSeconds;
     var ballRestDeg = Math.random() * 360;
@@ -4156,7 +4344,7 @@ function pageRuleta(user) {
         var idx = WHEEL_ORDER.indexOf(number);
         if (idx < 0) idx = 0;
         var elapsedMs = startTs === null ? 0 : Math.max(0, performance.now() - startTs);
-        var durationMs = Math.max(700, SPIN_MS - elapsedMs);
+        var durationMs = Math.max(minSettleMs, spinMs - elapsedMs);
         var duration = durationMs / 1000;
         var curWheel = wheelRotation;
         var curBall = ballRotation;
@@ -4283,6 +4471,301 @@ function pageRuleta(user) {
     };
   }
 
+  /* ---------- Apuestas internas de números (split/street/corner/line) ---------- */
+
+  function isValidCombo(type, nums) {
+    var combos = NUMBER_COMBOS[type];
+    if (!combos || !Array.isArray(nums)) return false;
+    var key = nums.slice().sort(function (a, b) { return a - b; }).join(',');
+    for (var i = 0; i < combos.length; i++) {
+      if (combos[i].join(',') === key) return true;
+    }
+    return false;
+  }
+
+  function betNumbers(b) {
+    if (!b) return null;
+    var raw = b.numbers !== undefined ? b.numbers : b.value;
+    if (!Array.isArray(raw)) return null;
+    return raw.slice().sort(function (a, b) { return a - b; });
+  }
+
+  function internalBetInfo(b) {
+    if (!b || !NUMBET_LABEL[b.type]) return null;
+    var nums = betNumbers(b);
+    if (!nums) return null;
+    var label = NUMBET_LABEL[b.type] + ' ' + nums.join('-');
+    return {
+      name: label,
+      chips: 1,
+      coverage: nums,
+      composition: label + ' (' + NUMBET_ODDS[b.type] + ')',
+      description: label + ' · paga ' + NUMBET_ODDS[b.type] + ' · cubre ' + nums.join(', ')
+    };
+  }
+
+  function betInfo(b) {
+    if (!b) return null;
+    if (b.type === 'call') return callBetInfo(b);
+    if (NUMBET_LABEL[b.type]) return internalBetInfo(b);
+    return null;
+  }
+
+  function buildZones() {
+    if (!zonesLayer || !zeroCombosEl) return;
+    zonesLayer.innerHTML = '';
+    zeroCombosEl.innerHTML = '';
+    comboButtons = [];
+    ['split', 'street', 'corner', 'line'].forEach(function (type) {
+      var combos = NUMBER_COMBOS[type] || [];
+      combos.forEach(function (nums) {
+        var fixed = nums.indexOf(0) !== -1;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        var label = NUMBET_KIND[type] + ' ' + nums.join('-');
+        btn.className = 'rlt-zone rlt-zone-' + type + (fixed ? ' rlt-zero-zone' : '');
+        btn.setAttribute('data-bet-type', type);
+        btn.setAttribute('data-numbers', nums.join(','));
+        btn.setAttribute('title', label + ' · paga ' + NUMBET_ODDS[type]);
+        btn.setAttribute('aria-label', label + ', paga ' + NUMBET_ODDS[type]);
+        if (fixed) {
+          var lbl = document.createElement('span');
+          lbl.className = 'rlt-zone-label';
+          var short = type === 'split' ? 'Cab ' : type === 'street' ? 'Calle ' : 'Esq ';
+          lbl.textContent = short + nums.join('-');
+          btn.appendChild(lbl);
+          zeroCombosEl.appendChild(btn);
+        } else {
+          var dot = document.createElement('span');
+          dot.className = 'rlt-zone-dot';
+          btn.appendChild(dot);
+          zonesLayer.appendChild(btn);
+        }
+        var chip = document.createElement('span');
+        chip.className = 'rlt-zone-chip';
+        btn.appendChild(chip);
+        comboButtons.push({ btn: btn, type: type, numbers: nums.slice(), fixed: fixed });
+      });
+    });
+    layoutZones();
+  }
+
+  function cellByNumber(n) {
+    return gridEl ? gridEl.querySelector('[data-bet-type="straight"][data-bet-value="' + n + '"]') : null;
+  }
+
+  function layoutZones() {
+    if (!gridEl || !zonesLayer) return;
+    var gr = gridEl.getBoundingClientRect();
+    comboButtons.forEach(function (cb) {
+      if (cb.fixed) return;
+      var rects = [];
+      for (var i = 0; i < cb.numbers.length; i++) {
+        var cell = cellByNumber(cb.numbers[i]);
+        if (cell) rects.push(cell.getBoundingClientRect());
+      }
+      if (!rects.length) return;
+      var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+      rects.forEach(function (r) {
+        left = Math.min(left, r.left);
+        top = Math.min(top, r.top);
+        right = Math.max(right, r.right);
+        bottom = Math.max(bottom, r.bottom);
+      });
+      var w, h, ax, ay;
+      if (cb.type === 'split' || cb.type === 'corner') {
+        var cx = 0, cy = 0;
+        rects.forEach(function (r) { cx += r.left + r.width / 2; cy += r.top + r.height / 2; });
+        ax = cx / rects.length;
+        ay = cy / rects.length;
+        w = 15;
+        h = 15;
+      } else if (cb.type === 'street') {
+        ax = (left + right) / 2;
+        ay = bottom - 1;
+        w = 24;
+        h = 12;
+      } else {
+        ax = (left + right) / 2;
+        ay = bottom - 1;
+        w = 36;
+        h = 12;
+      }
+      cb.btn.style.width = w + 'px';
+      cb.btn.style.height = h + 'px';
+      cb.btn.style.left = (ax - gr.left - w / 2).toFixed(1) + 'px';
+      cb.btn.style.top = (ay - gr.top - h / 2).toFixed(1) + 'px';
+    });
+  }
+
+  function buildRacetrack() {
+    if (!trackOval) return;
+    var W = 1000, H = 300, left = 52, right = 948, top = 34, bottom = 266, R = 116, cy = 150;
+    var straight = (right - left) - 2 * R;
+    var arc = Math.PI * R;
+    var total = 2 * straight + 2 * arc;
+    for (var i = 0; i < TRACK_ORDER.length; i++) {
+      var s = (i * total) / TRACK_ORDER.length;
+      var x, y, a, d;
+      if (s < straight) {
+        x = left + R + s;
+        y = top;
+      } else if (s < straight + arc) {
+        a = -Math.PI / 2 + ((s - straight) / arc) * Math.PI;
+        x = right - R + R * Math.cos(a);
+        y = cy + R * Math.sin(a);
+      } else if (s < 2 * straight + arc) {
+        d = s - straight - arc;
+        x = right - R - d;
+        y = bottom;
+      } else {
+        a = Math.PI / 2 + ((s - 2 * straight - arc) / arc) * Math.PI;
+        x = left + R + R * Math.cos(a);
+        y = cy + R * Math.sin(a);
+      }
+      var n = TRACK_ORDER[i];
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rlt-track-num is-' + ballColor(n);
+      btn.setAttribute('data-bet-type', 'straight');
+      btn.setAttribute('data-bet-value', String(n));
+      btn.setAttribute('data-track-number', String(n));
+      btn.setAttribute('title', 'Pleno ' + n + ' · paga 35:1 · clic para sumar ficha');
+      btn.setAttribute('aria-label', 'Pleno al ' + n + ' en la pista');
+      btn.style.left = ((x / W) * 100).toFixed(2) + '%';
+      btn.style.top = ((y / H) * 100).toFixed(2) + '%';
+      var lbl = document.createElement('span');
+      lbl.className = 'rlt-num-label';
+      lbl.textContent = String(n);
+      var stack = document.createElement('span');
+      stack.className = 'rlt-stack';
+      stack.setAttribute('aria-hidden', 'true');
+      btn.appendChild(lbl);
+      btn.appendChild(stack);
+      trackOval.appendChild(btn);
+    }
+  }
+
+  function setTableView(view) {
+    tableView = view === 'track' ? 'track' : 'felt';
+    document.body.classList.toggle('rlt-track-mode', tableView === 'track');
+    viewBtns.forEach(function (b) {
+      var active = b.getAttribute('data-view') === tableView;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    if (tableView === 'felt') setTimeout(layoutZones, 40);
+  }
+
+  function betCoverage(b) {
+    if (!b) return [];
+    if (b.type === 'call') {
+      var ci = callBetInfo(b);
+      return ci ? ci.coverage : [];
+    }
+    if (NUMBET_LABEL[b.type]) return betNumbers(b) || [];
+    var out = [];
+    var i;
+    if (b.type === 'straight') return [Number(b.value)];
+    if (b.type === 'red') return REDS.slice();
+    if (b.type === 'black') {
+      for (i = 1; i <= 36; i++) if (REDS.indexOf(i) === -1) out.push(i);
+      return out;
+    }
+    if (b.type === 'even') {
+      for (i = 2; i <= 36; i += 2) out.push(i);
+      return out;
+    }
+    if (b.type === 'odd') {
+      for (i = 1; i <= 35; i += 2) out.push(i);
+      return out;
+    }
+    if (b.type === 'low') {
+      for (i = 1; i <= 18; i++) out.push(i);
+      return out;
+    }
+    if (b.type === 'high') {
+      for (i = 19; i <= 36; i++) out.push(i);
+      return out;
+    }
+    if (b.type === 'dozen') {
+      var d = Number(b.value);
+      for (i = (d - 1) * 12 + 1; i <= d * 12; i++) out.push(i);
+      return out;
+    }
+    if (b.type === 'column') {
+      var c = Number(b.value);
+      for (i = 1; i <= 36; i++) if (((i - 1) % 3) + 1 === c) out.push(i);
+      return out;
+    }
+    return out;
+  }
+
+  function updateCoverage() {
+    if (!coverageEl) return;
+    var seen = {};
+    var count = 0;
+    for (var i = 0; i < bets.length; i++) {
+      var nums = betCoverage(bets[i]);
+      for (var j = 0; j < nums.length; j++) {
+        var n = nums[j];
+        if (Number.isInteger(n) && n >= 0 && n <= 36 && !seen[n]) {
+          seen[n] = true;
+          count++;
+        }
+      }
+    }
+    var pct = count === 0 ? '0' : ((count / 37) * 100).toFixed(1).replace('.', ',');
+    coverageEl.textContent = 'COBERTURA: ' + pct + '%';
+    coverageEl.title = count + ' de 37 números cubiertos';
+  }
+
+  function previewZone(numbers, on) {
+    if (!board) return;
+    var set = {};
+    (numbers || []).forEach(function (n) { set[n] = true; });
+    var cells = board.querySelectorAll('[data-bet-type="straight"]');
+    for (var i = 0; i < cells.length; i++) {
+      var n = Number(cells[i].dataset.betValue);
+      cells[i].classList.toggle('is-zone-preview', !!on && !!set[n]);
+    }
+  }
+
+  function addNumbersBet(type, numbers) {
+    if (spinning) return;
+    var nums = numbers.slice().sort(function (a, b) { return a - b; });
+    if (!isValidCombo(type, nums)) {
+      showError('Apuesta inválida: combinación no permitida en el paño.');
+      return;
+    }
+    if (bets.length >= CFG.maxBets) {
+      showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
+      return;
+    }
+    if (isFinite(balanceCents) && totalBetCents() + chipCents > balanceCents) {
+      showError('Saldo insuficiente para esta apuesta.');
+      return;
+    }
+    bets.push({ type: type, numbers: nums, amountCents: chipCents });
+    showError('');
+    renderBets();
+  }
+
+  function removeComboBet(type, numbers) {
+    if (spinning) return;
+    var key = numbers.slice().sort(function (a, b) { return a - b; }).join(',');
+    for (var i = bets.length - 1; i >= 0; i--) {
+      var b = bets[i];
+      var bn = betNumbers(b);
+      if (b.type === type && bn && bn.join(',') === key) {
+        bets.splice(i, 1);
+        break;
+      }
+    }
+    showError('');
+    renderBets();
+  }
+
   function callInfoForButton(btn) {
     var value = btn.getAttribute('data-call');
     var bet = { type: 'call', value: value };
@@ -4298,6 +4781,14 @@ function pageRuleta(user) {
       btn.innerHTML = '<span>' + res.info.name + '</span> <em>' + res.info.chips + ' fichas</em>';
       btn.title = res.info.description;
       btn.setAttribute('aria-label', res.info.description);
+    });
+    trackCallBtns.forEach(function (btn) {
+      var value = btn.getAttribute('data-call');
+      var info = callBetInfo({ type: 'call', value: value });
+      if (info) {
+        btn.title = info.description;
+        btn.setAttribute('aria-label', info.description);
+      }
     });
   }
 
@@ -4335,9 +4826,9 @@ function pageRuleta(user) {
     if (!callsActiveEl) return;
     var active = [];
     for (var i = 0; i < bets.length; i++) {
-      if (bets[i].type !== 'call') continue;
-      var info = callBetInfo(bets[i]);
-      if (info) active.push({ bet: bets[i], info: info, index: i, cost: info.chips * bets[i].amountCents });
+      var info = betInfo(bets[i]);
+      if (!info) continue;
+      active.push({ bet: bets[i], info: info, index: i, cost: betCostCents(bets[i]) });
     }
     callsActiveEl.innerHTML = '';
     if (!active.length) {
@@ -4355,7 +4846,7 @@ function pageRuleta(user) {
         nm.textContent = a.info.name;
         var meta = document.createElement('span');
         meta.className = 'rlt-call-item-meta';
-        meta.textContent = a.info.chips + ' fichas × ' + money(a.bet.amountCents) + ' · total ' + money(a.cost);
+        meta.textContent = a.info.chips + (a.info.chips === 1 ? ' ficha' : ' fichas') + ' × ' + money(a.bet.amountCents) + ' · total ' + money(a.cost);
         main.appendChild(nm);
         main.appendChild(meta);
         var rm = document.createElement('button');
@@ -4372,9 +4863,7 @@ function pageRuleta(user) {
     }
     var covered = {};
     active.forEach(function (a) {
-      callComponents(a.bet).forEach(function (c) {
-        c.numbers.forEach(function (n) { covered[n] = true; });
-      });
+      a.info.coverage.forEach(function (n) { covered[n] = true; });
     });
     if (board) {
       var numCells = board.querySelectorAll('[data-bet-type="straight"]');
@@ -4396,12 +4885,27 @@ function pageRuleta(user) {
   function renderBets() {
     var cells = board ? board.querySelectorAll('[data-bet-type]') : [];
     var totals = {};
+    var comboBadges = {};
     for (var i = 0; i < bets.length; i++) {
       var b = bets[i];
       if (b.type === 'call') continue;
+      if (NUMBET_LABEL[b.type]) {
+        var ckey = b.type + ':' + betNumbers(b).join(',');
+        comboBadges[ckey] = (comboBadges[ckey] || 0) + b.amountCents;
+        continue;
+      }
       var key = b.type + ':' + (b.value === undefined ? '' : b.value);
       totals[key] = (totals[key] || 0) + b.amountCents;
     }
+    comboButtons.forEach(function (cb) {
+      var ck = cb.type + ':' + cb.numbers.join(',');
+      var cAmt = comboBadges[ck] || 0;
+      cb.btn.classList.toggle('has-chip', cAmt > 0);
+      var chipEl = cb.btn.querySelector('.rlt-zone-chip');
+      if (chipEl) chipEl.textContent = cAmt > 0 ? fmtChip(cAmt) : '';
+      if (cAmt > 0) cb.btn.setAttribute('data-chip', fmtChip(cAmt));
+      else cb.btn.removeAttribute('data-chip');
+    });
     for (var j = 0; j < cells.length; j++) {
       var cell = cells[j];
       var ck = cell.dataset.betType + ':' + (cell.dataset.betValue === undefined ? '' : cell.dataset.betValue);
@@ -4421,8 +4925,17 @@ function pageRuleta(user) {
     }
     if (totalBetEl) totalBetEl.textContent = money(totalBetCents());
     if (clearBtn) clearBtn.disabled = spinning || bets.length === 0;
+    if (undoBtn) undoBtn.disabled = spinning || bets.length === 0;
     if (repeatBtn) repeatBtn.disabled = spinning || !lastBet || lastBet.length === 0;
     renderCalls();
+    updateCoverage();
+  }
+
+  function undoLastBet() {
+    if (spinning || !bets.length) return;
+    bets.pop();
+    showError('');
+    renderBets();
   }
 
   function addBetFromCell(cell) {
@@ -4505,6 +5018,75 @@ function pageRuleta(user) {
     });
   }
 
+  function ballColor(n) {
+    if (n === 0) return 'green';
+    return REDS.indexOf(n) !== -1 ? 'red' : 'black';
+  }
+
+  function renderStats() {
+    if (recentEl) {
+      recentEl.innerHTML = '';
+      if (!recentSpins.length) {
+        var empty = document.createElement('span');
+        empty.className = 'muted small';
+        empty.textContent = 'Sin giros.';
+        recentEl.appendChild(empty);
+      } else {
+        recentSpins.slice(0, 20).forEach(function (h) {
+          var b = document.createElement('span');
+          b.className = 'rlt-history-ball rlt-stat-ball is-' + h.color;
+          b.textContent = String(h.number);
+          recentEl.appendChild(b);
+        });
+      }
+    }
+    var counts = {};
+    var lastSeen = {};
+    recentSpins.forEach(function (h, idx) {
+      counts[h.number] = (counts[h.number] || 0) + 1;
+      if (lastSeen[h.number] === undefined) lastSeen[h.number] = idx;
+    });
+    var hotNums = [];
+    for (var n = 0; n <= 36; n++) if (counts[n]) hotNums.push(n);
+    hotNums.sort(function (a, b) {
+      if (counts[b] !== counts[a]) return counts[b] - counts[a];
+      return lastSeen[a] - lastSeen[b];
+    });
+    var coldNums = [];
+    for (var m = 0; m <= 36; m++) coldNums.push(m);
+    coldNums.sort(function (a, b) {
+      var ca = counts[a] || 0, cb2 = counts[b] || 0;
+      if (ca !== cb2) return ca - cb2;
+      return a - b;
+    });
+    function fillTemp(el, nums) {
+      if (!el) return;
+      el.innerHTML = '';
+      if (!nums.length) {
+        var dash = document.createElement('span');
+        dash.className = 'muted small';
+        dash.textContent = '—';
+        el.appendChild(dash);
+        return;
+      }
+      nums.slice(0, 5).forEach(function (num) {
+        var item = document.createElement('span');
+        item.className = 'rlt-temp-item';
+        var b = document.createElement('span');
+        b.className = 'rlt-history-ball rlt-stat-ball is-' + ballColor(num);
+        b.textContent = String(num);
+        var cnt = document.createElement('span');
+        cnt.className = 'rlt-temp-count';
+        cnt.textContent = '×' + (counts[num] || 0);
+        item.appendChild(b);
+        item.appendChild(cnt);
+        el.appendChild(item);
+      });
+    }
+    fillTemp(hotEl, hotNums.length ? hotNums : []);
+    fillTemp(coldEl, coldNums);
+  }
+
   async function loadHistory() {
     try {
       var res = await fetch('/api/ruleta/history', { headers: { 'Accept': 'application/json' } });
@@ -4512,7 +5094,11 @@ function pageRuleta(user) {
       var payload = await res.json();
       if (payload && Array.isArray(payload.spins)) {
         history = payload.spins.slice(0, 10);
+        recentSpins = payload.spins.slice(0, 20).map(function (s) {
+          return { number: Number(s.number), color: s.color };
+        });
         renderHistory();
+        renderStats();
       }
     } catch (e) { /* historial solo informativo */ }
   }
@@ -4524,13 +5110,20 @@ function pageRuleta(user) {
     if (board) board.classList.toggle('is-locked', on);
     if (spinBtn) {
       spinBtn.disabled = on;
-      spinBtn.textContent = on ? 'GIRANDO…' : 'GIRAR';
+      var spinLabel = spinBtn.querySelector('.rlt-spin-label');
+      if (spinLabel) spinLabel.textContent = on ? 'GIRANDO…' : 'GIRAR';
+      else spinBtn.textContent = on ? 'GIRANDO…' : 'GIRAR';
       if (on) spinBtn.setAttribute('aria-busy', 'true');
       else spinBtn.removeAttribute('aria-busy');
     }
     for (var i = 0; i < chipEls.length; i++) chipEls[i].disabled = on;
     for (var j = 0; j < callBtns.length; j++) callBtns[j].disabled = on;
     for (var k = 0; k < callSelects.length; k++) callSelects[k].disabled = on;
+    for (var z = 0; z < comboButtons.length; z++) comboButtons[z].btn.disabled = on;
+    if (quickToggle) quickToggle.disabled = on;
+    if (partageToggle) partageToggle.disabled = on;
+    if (fullBtn) fullBtn.disabled = on;
+    if (undoBtn) undoBtn.disabled = on || bets.length === 0;
     renderBets();
   }
 
@@ -4543,8 +5136,37 @@ function pageRuleta(user) {
     }
   }
 
+  function highlightBoardNumber(number) {
+    if (!board) return;
+    var target = number === null || number === undefined ? null : String(number);
+    var cells = board.querySelectorAll('[data-bet-type="straight"]');
+    for (var i = 0; i < cells.length; i++) {
+      cells[i].classList.toggle('is-winning-number', target !== null && cells[i].dataset.betValue === target);
+    }
+  }
+
+  function burstConfetti() {
+    if (!confettiEl) return;
+    confettiEl.innerHTML = '';
+    var colors = ['#f5c451', '#fde68a', '#22c55e', '#f87171', '#ffffff'];
+    for (var i = 0; i < 22; i++) {
+      var p = document.createElement('span');
+      p.className = 'rlt-confetti-piece';
+      p.style.setProperty('--cx', (Math.random() * 100).toFixed(1) + '%');
+      p.style.setProperty('--cy', (-20 - Math.random() * 40).toFixed(1) + 'px');
+      p.style.setProperty('--cr', (Math.random() * 360).toFixed(0) + 'deg');
+      p.style.setProperty('--cc', colors[i % colors.length]);
+      p.style.setProperty('--cd', (600 + Math.random() * 500).toFixed(0) + 'ms');
+      confettiEl.appendChild(p);
+    }
+    setTimeout(function () {
+      if (confettiEl) confettiEl.innerHTML = '';
+    }, 1400);
+  }
+
   function clearResultForSpin() {
     highlightWinningSector(null);
+    highlightBoardNumber(null);
     resultBall.textContent = '—';
     resultBall.dataset.color = 'none';
     resultEl.classList.remove('is-win');
@@ -4553,6 +5175,7 @@ function pageRuleta(user) {
       breakdownEl.hidden = true;
       breakdownEl.innerHTML = '';
     }
+    if (confettiEl) confettiEl.innerHTML = '';
     lastWinEl.textContent = money(0);
   }
 
@@ -4560,8 +5183,10 @@ function pageRuleta(user) {
     if (!breakdownEl) return;
     breakdownEl.innerHTML = '';
     var lines = [];
+    var partageTotal = 0;
     if (payload && Array.isArray(payload.payouts)) {
       payload.payouts.forEach(function (p) {
+        if (p && p.partageRefundCents > 0) partageTotal += p.partageRefundCents;
         if (!p || p.type !== 'call' || !Array.isArray(p.components)) return;
         p.components.forEach(function (c) {
           if (c.winCents > 0) {
@@ -4571,6 +5196,9 @@ function pageRuleta(user) {
           }
         });
       });
+    }
+    if (partageTotal > 0) {
+      lines.unshift(payload.number + ' · La Partage: devuelve ' + money(partageTotal));
     }
     if (!lines.length) {
       breakdownEl.hidden = true;
@@ -4587,12 +5215,17 @@ function pageRuleta(user) {
 
   function showResult(payload) {
     highlightWinningSector(payload.number);
+    highlightBoardNumber(payload.number);
     var colorLabel = payload.color === 'red' ? 'Rojo' : payload.color === 'black' ? 'Negro' : 'Verde';
     resultBall.textContent = String(payload.number);
     resultBall.dataset.color = payload.color;
+    resultBall.classList.remove('is-pop');
+    void resultBall.offsetWidth;
+    resultBall.classList.add('is-pop');
     if (payload.totalWinCents > 0) {
       resultEl.classList.add('is-win');
       resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · ganaste ' + money(payload.totalWinCents) + '.';
+      burstConfetti();
     } else {
       resultEl.classList.remove('is-win');
       resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · sin premio.';
@@ -4618,7 +5251,7 @@ function pageRuleta(user) {
       var res = await fetch('/api/ruleta/spin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bets: bets })
+        body: JSON.stringify({ bets: bets, laPartage: laPartage })
       });
       httpOk = res.ok;
       try { payload = await res.json(); } catch (e) { payload = null; }
@@ -4661,22 +5294,76 @@ function pageRuleta(user) {
     });
     if (history.length > 10) history.length = 10;
     renderHistory();
+    recentSpins.unshift({ number: payload.number, color: payload.color });
+    if (recentSpins.length > 20) recentSpins.length = 20;
+    renderStats();
     bets = [];
     renderBets();
   }
 
   /* ---------- Eventos ---------- */
 
+  function updateRtpInfo() {
+    if (!rtpInfoEl) return;
+    rtpInfoEl.textContent = laPartage
+      ? 'La Partage ON · RTP chances simples ' + RTP_PARTAGE_LABEL + ' · resto ' + RTP_LABEL
+      : 'RTP ' + RTP_LABEL + ' · con La Partage: ' + RTP_PARTAGE_LABEL + ' en simples';
+  }
+
+  function updateFullscreenLabel() {
+    if (!fullBtn) return;
+    var isFs = !!document.fullscreenElement;
+    var label = isFs ? 'Salir de pantalla completa' : 'Pantalla completa';
+    if (fullBtn.lastChild && fullBtn.lastChild.nodeType === 3) fullBtn.lastChild.textContent = ' ' + label;
+    else fullBtn.textContent = label;
+  }
+
   if (board) {
     board.addEventListener('click', function (ev) {
+      var trackCall = ev.target && ev.target.closest ? ev.target.closest('.rlt-track-call') : null;
+      if (trackCall) {
+        if (spinning) return;
+        addCallBet(trackCall.getAttribute('data-call'));
+        return;
+      }
+      var zone = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (zone) {
+        if (spinning) return;
+        var ztype = zone.getAttribute('data-bet-type');
+        var znums = zone.getAttribute('data-numbers').split(',').map(Number);
+        addNumbersBet(ztype, znums);
+        return;
+      }
       var cell = ev.target && ev.target.closest ? ev.target.closest('[data-bet-type]') : null;
       if (cell) addBetFromCell(cell);
     });
     board.addEventListener('contextmenu', function (ev) {
+      var zone = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (zone) {
+        ev.preventDefault();
+        removeComboBet(zone.getAttribute('data-bet-type'), zone.getAttribute('data-numbers').split(',').map(Number));
+        return;
+      }
       var cell = ev.target && ev.target.closest ? ev.target.closest('[data-bet-type]') : null;
       if (!cell) return;
       ev.preventDefault();
       removeBetFromCell(cell);
+    });
+    board.addEventListener('mouseover', function (ev) {
+      var z = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (z) previewZone(z.getAttribute('data-numbers').split(',').map(Number), true);
+    });
+    board.addEventListener('mouseout', function (ev) {
+      var z = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (z) previewZone(z.getAttribute('data-numbers').split(',').map(Number), false);
+    });
+    board.addEventListener('focusin', function (ev) {
+      var z = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (z) previewZone(z.getAttribute('data-numbers').split(',').map(Number), true);
+    });
+    board.addEventListener('focusout', function (ev) {
+      var z = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
+      if (z) previewZone(z.getAttribute('data-numbers').split(',').map(Number), false);
     });
   }
 
@@ -4685,7 +5372,9 @@ function pageRuleta(user) {
       if (spinning) return;
       var btn = ev.currentTarget;
       chipCents = Number(btn.dataset.cents);
-      for (var j = 0; j < chipEls.length; j++) chipEls[j].classList.toggle('is-active', chipEls[j] === btn);
+      for (var j = 0; j < chipEls.length; j++) {
+        chipEls[j].classList.toggle('is-active', Number(chipEls[j].dataset.cents) === chipCents);
+      }
     });
   }
 
@@ -4712,7 +5401,7 @@ function pageRuleta(user) {
       var btn = ev.target && ev.target.closest ? ev.target.closest('.rlt-call-remove') : null;
       if (!btn || spinning) return;
       var idx = Number(btn.getAttribute('data-bet-index'));
-      if (Number.isInteger(idx) && idx >= 0 && idx < bets.length && bets[idx].type === 'call') {
+      if (Number.isInteger(idx) && idx >= 0 && idx < bets.length && betInfo(bets[idx])) {
         bets.splice(idx, 1);
         showError('');
         renderBets();
@@ -4724,6 +5413,10 @@ function pageRuleta(user) {
     repeatBtn.addEventListener('click', repeatLastBet);
   }
 
+  if (undoBtn) {
+    undoBtn.addEventListener('click', undoLastBet);
+  }
+
   if (clearBtn) {
     clearBtn.addEventListener('click', function () {
       if (spinning) return;
@@ -4733,6 +5426,69 @@ function pageRuleta(user) {
     });
   }
 
+  if (quickToggle) {
+    quickToggle.addEventListener('change', function () { quickSpin = quickToggle.checked; });
+  }
+
+  if (partageToggle) {
+    partageToggle.addEventListener('change', function () {
+      laPartage = partageToggle.checked;
+      updateRtpInfo();
+    });
+  }
+
+  viewBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      setTableView(btn.getAttribute('data-view'));
+    });
+  });
+
+  if (fullBtn) {
+    fullBtn.addEventListener('click', function () {
+      if (!stageEl) return;
+      try {
+        if (document.fullscreenElement) {
+          if (document.exitFullscreen) document.exitFullscreen();
+        } else if (stageEl.requestFullscreen) {
+          var p = stageEl.requestFullscreen();
+          if (p && typeof p.catch === 'function') p.catch(function () {});
+        }
+      } catch (e) { /* fullscreen no disponible */ }
+    });
+  }
+  document.addEventListener('fullscreenchange', updateFullscreenLabel);
+
+  var tabBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-tab'));
+  var toolPanels = Array.prototype.slice.call(document.querySelectorAll('.rlt-tool-panel'));
+  function closeToolPanels(except) {
+    toolPanels.forEach(function (p) {
+      if (p !== except) p.hidden = true;
+    });
+    tabBtns.forEach(function (b) {
+      var isExcept = except && b.getAttribute('data-panel') === except.getAttribute('data-panel');
+      if (!isExcept) b.setAttribute('aria-expanded', 'false');
+    });
+  }
+  tabBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var name = btn.getAttribute('data-panel');
+      var panel = document.getElementById('rlt-panel-' + name);
+      if (!panel) return;
+      var willOpen = panel.hidden;
+      closeToolPanels(willOpen ? panel : null);
+      panel.hidden = !willOpen;
+      btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      if (willOpen && name === 'calls') updateCallButtonMeta();
+    });
+  });
+  var closePanelBtns = Array.prototype.slice.call(document.querySelectorAll('[data-close-panel]'));
+  closePanelBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () { closeToolPanels(null); });
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') closeToolPanels(null);
+  });
+
   if (form) {
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
@@ -4741,10 +5497,22 @@ function pageRuleta(user) {
   }
 
   buildWheel();
+  buildRacetrack();
+  buildZones();
+  setTableView('felt');
   updateCallButtonMeta();
+  updateRtpInfo();
+  updateFullscreenLabel();
   renderBets();
   renderHistory();
+  renderStats();
   loadHistory();
+  window.addEventListener('resize', layoutZones);
+  if (window.ResizeObserver && gridEl) {
+    var zoneObserver = new ResizeObserver(function () { layoutZones(); });
+    zoneObserver.observe(gridEl);
+  }
+  setTimeout(layoutZones, 60);
 })();
 </script>`;
   return layout({ title: RULETA_GAME_NAME, user, body, active: 'ruleta' });
@@ -6873,6 +7641,10 @@ async function handleRuletaSpin(req, res, user) {
   if (!parsed.ok) return ownGameError(res, 400, 'INVALID_BET', `${parsed.message} Mandá { bets: [...] }.`);
   const check = validateRouletteBets(parsed.body.bets);
   if (!check.ok) return ownGameError(res, 400, 'INVALID_BET', check.message);
+  if (parsed.body.laPartage !== undefined && typeof parsed.body.laPartage !== 'boolean') {
+    return ownGameError(res, 400, 'INVALID_BET', 'laPartage tiene que ser booleano (true o false).');
+  }
+  const laPartage = parsed.body.laPartage === true;
   if (Number(user.frozen) === 1) {
     return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
   }
@@ -6901,7 +7673,7 @@ async function handleRuletaSpin(req, res, user) {
   let outcome;
   try {
     const number = RULETA_TEST_FORCE_NUMBER != null ? RULETA_TEST_FORCE_NUMBER : drawRouletteNumber();
-    outcome = evaluateRouletteBets(bets, number);
+    outcome = evaluateRouletteBets(bets, number, { laPartage });
   } catch (err) {
     console.error('[ruleta] sorteo falló:', err);
     try {
@@ -6991,6 +7763,8 @@ async function handleRuletaSpin(req, res, user) {
     color: outcome.color,
     payouts: outcome.payouts,
     totalWinCents: outcome.totalWinCents,
+    partageRefundCents: outcome.partageRefundCents || 0,
+    laPartage,
     bets,
     betCents: totalBetCents,
     balanceCents,

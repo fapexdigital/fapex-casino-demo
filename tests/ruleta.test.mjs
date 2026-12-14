@@ -37,6 +37,10 @@ import {
   callBetComponents,
   callBetCostCents,
   callBetCoverage,
+  NUMBER_BET_COMBOS,
+  NUMBER_BET_MULTIPLIER,
+  isValidNumbersBet,
+  betNumberList,
 } from '../src/ruleta.mjs';
 import { mulberry32 } from '../src/own-game.mjs';
 
@@ -1131,6 +1135,291 @@ test('8. Ruleta: call bets end-to-end en /api/ruleta/spin (débito total, pago, 
       0,
     );
 
+    assertLedgerHealthy(dbPath);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('8b. Ruleta: apuestas internas split/street/corner/line validan combinaciones y pagan 17:1/11:1/8:1/5:1', () => {
+  // Cantidades canónicas del paño europeo.
+  assert.equal(NUMBER_BET_COMBOS.split.length, 60);
+  assert.equal(NUMBER_BET_COMBOS.street.length, 14);
+  assert.equal(NUMBER_BET_COMBOS.corner.length, 23);
+  assert.equal(NUMBER_BET_COMBOS.line.length, 6);
+  assert.equal(NUMBER_BET_MULTIPLIER.split, 18);
+  assert.equal(NUMBER_BET_MULTIPLIER.street, 12);
+  assert.equal(NUMBER_BET_MULTIPLIER.corner, 9);
+  assert.equal(NUMBER_BET_MULTIPLIER.line, 6);
+  // Todas las combinaciones tienen la longitud correcta y números únicos 0..36.
+  for (const [type, expectedLen] of [['split', 2], ['street', 3], ['corner', 4], ['line', 6]]) {
+    for (const c of NUMBER_BET_COMBOS[type]) {
+      assert.equal(c.length, expectedLen);
+      assert.equal(new Set(c).size, c.length);
+      for (const n of c) assert.ok(Number.isInteger(n) && n >= 0 && n <= 36);
+      assert.equal(isValidNumbersBet(type, c), true);
+    }
+  }
+  // Combos válidos del paño (incluye los especiales con 0).
+  const valid = [
+    ['split', [1, 2]], ['split', [2, 3]], ['split', [1, 4]], ['split', [33, 36]],
+    ['split', [0, 1]], ['split', [0, 2]], ['split', [0, 3]],
+    ['street', [1, 2, 3]], ['street', [34, 35, 36]], ['street', [0, 1, 2]], ['street', [0, 2, 3]],
+    ['corner', [1, 2, 4, 5]], ['corner', [2, 3, 5, 6]], ['corner', [32, 33, 35, 36]], ['corner', [0, 1, 2, 3]],
+    ['line', [1, 2, 3, 4, 5, 6]], ['line', [31, 32, 33, 34, 35, 36]],
+  ];
+  for (const [type, numbers] of valid) {
+    assert.equal(isValidNumbersBet(type, numbers), true, `${type} ${numbers}`);
+    assert.equal(validateBets([{ type, numbers, amountCents: 100 }]).ok, true);
+    assert.equal(validateBets([{ type, value: numbers, amountCents: 100 }]).ok, true);
+  }
+  // Combinaciones inválidas: no cualquier conjunto de números vale.
+  const invalid = [
+    ['split', [1, 3]], ['split', [0, 4]], ['split', [1, 5]], ['split', [4, 6]], ['split', [1, 2, 3]], ['split', [1]], ['split', [36, 37]], ['split', [1, 1]],
+    ['street', [0, 1, 3]], ['street', [2, 3, 4]], ['street', [1, 2, 4]], ['street', [4, 5, 6, 7]], ['street', [1, 2]],
+    ['corner', [1, 2, 3, 4]], ['corner', [1, 2, 3, 5]], ['corner', [0, 1, 2, 4]], ['corner', [1, 2, 4]], ['corner', [1, 2, 4, 5, 6]],
+    ['line', [2, 3, 4, 5, 6, 7]], ['line', [0, 1, 2, 3, 4, 5]], ['line', [1, 2, 3, 4, 5]],
+  ];
+  for (const [type, numbers] of invalid) {
+    assert.equal(isValidNumbersBet(type, numbers), false, `${type} ${JSON.stringify(numbers)}`);
+    const r = validateBets([{ type, numbers, amountCents: 100 }]);
+    assert.equal(r.ok, false, `tiene que rechazar ${type} ${JSON.stringify(numbers)}`);
+    const rv = validateBets([{ type, value: numbers, amountCents: 100 }]);
+    assert.equal(rv.ok, false);
+  }
+  const badBets = [
+    { type: 'split', amountCents: 100 },
+    { type: 'split', numbers: '1,2', amountCents: 100 },
+    { type: 'split', numbers: [1, '2'], amountCents: 100 },
+    { type: 'split', numbers: [1, 2.5], amountCents: 100 },
+    { type: 'split', numbers: [1, 2], amountCents: 9 },
+    { type: 'split', numbers: [1, 2], amountCents: 5001 },
+    { type: 'street', numbers: [1, 2, 3], amountCents: 10.5 },
+    { type: 'corner', numbers: [1, 2, 4, 5], amountCents: '100' },
+    { type: 'line', numbers: [1, 2, 3, 4, 5, 6], amountCents: 9 },
+  ];
+  for (const b of badBets) assert.equal(validateBets([b]).ok, false, JSON.stringify(b));
+
+  // Pagos y normalización.
+  const expectWin = [
+    ['split', [1, 2], 100, 1, 1800],
+    ['split', [1, 2], 100, 2, 1800],
+    ['split', [0, 3], 100, 0, 1800],
+    ['split', [1, 2], 100, 3, 0],
+    ['street', [4, 5, 6], 100, 5, 1200],
+    ['street', [0, 2, 3], 100, 2, 1200],
+    ['street', [4, 5, 6], 100, 7, 0],
+    ['corner', [1, 2, 4, 5], 100, 4, 900],
+    ['corner', [0, 1, 2, 3], 100, 3, 900],
+    ['corner', [1, 2, 4, 5], 100, 3, 0],
+    ['line', [1, 2, 3, 4, 5, 6], 100, 6, 600],
+    ['line', [7, 8, 9, 10, 11, 12], 100, 7, 600],
+    ['line', [1, 2, 3, 4, 5, 6], 100, 7, 0],
+  ];
+  for (const [type, numbers, unit, n, expected] of expectWin) {
+    const ev = evaluateBets([{ type, numbers, amountCents: unit }], n);
+    assert.equal(ev.totalWinCents, expected, `${type} ${numbers} con ${n}`);
+    const p = ev.payouts[0];
+    assert.equal(p.type, type);
+    assert.deepEqual(p.numbers, numbers);
+    assert.equal(p.multiplier, expected / unit);
+    assert.equal(p.winCents, expected);
+    assert.equal(p.partageRefundCents, 0);
+  }
+  // [3,6] es un split horizontal válido y se normaliza el orden de los números.
+  assert.equal(betMultiplier({ type: 'split', value: [3, 6] }, 6), 18);
+  assert.deepEqual(betNumberList({ type: 'corner', value: [5, 4, 2, 1] }), [1, 2, 4, 5]);
+
+  // RTP teórico exacto 36/37 y simulado para cada tipo.
+  const randInt = (() => {
+    const next = mulberry32(20261214);
+    return (limit) => Math.floor(next() * limit);
+  })();
+  for (const [type, numbers] of [['split', [1, 2]], ['street', [1, 2, 3]], ['corner', [1, 2, 4, 5]], ['line', [1, 2, 3, 4, 5, 6]]]) {
+    let sum = 0;
+    for (let n = 0; n <= 36; n++) sum += betMultiplier({ type, numbers }, n);
+    assert.ok(Math.abs(sum / 37 - RTP) < 1e-12, `${type} RTP exacto`);
+    const sim = simulateRouletteRtp({ type, numbers, spins: 1_000_000, randInt });
+    assert.ok(
+      Math.abs(sim.measuredRtp - 36 / 37) <= 0.015,
+      `RTP ${type}: ${(sim.measuredRtp * 100).toFixed(3)}% fuera de 97,3% ± 1,5 pp`,
+    );
+  }
+});
+
+test('9. Ruleta: La Partage devuelve 50% de chances simples en 0 (RTP 98,65%) y se acredita end-to-end', async () => {
+  const simple = [
+    { type: 'red', amountCents: 100 },
+    { type: 'black', amountCents: 100 },
+    { type: 'even', amountCents: 100 },
+    { type: 'odd', amountCents: 100 },
+    { type: 'low', amountCents: 100 },
+    { type: 'high', amountCents: 100 },
+  ];
+  const off = evaluateBets(simple, 0);
+  assert.equal(off.totalWinCents, 0);
+  assert.equal(off.partageRefundCents, 0);
+  for (const p of off.payouts) assert.equal(p.partageRefundCents, 0);
+
+  const on = evaluateBets(simple, 0, { laPartage: true });
+  assert.equal(on.laPartage, true);
+  assert.equal(on.partageRefundCents, 300);
+  assert.equal(on.totalWinCents, 300);
+  for (const p of on.payouts) {
+    assert.equal(p.winCents, 0);
+    assert.equal(p.partageRefundCents, 50);
+  }
+  // El resto (pleno, docena, columna, call) no cobra La Partage.
+  const mixed = evaluateBets(
+    [
+      { type: 'straight', value: 1, amountCents: 100 },
+      { type: 'straight', value: 0, amountCents: 100 },
+      { type: 'dozen', value: 1, amountCents: 100 },
+      { type: 'column', value: 1, amountCents: 100 },
+      { type: 'call', value: 'voisins', amountCents: 10 },
+      { type: 'red', amountCents: 200 },
+    ],
+    0,
+    { laPartage: true },
+  );
+  assert.equal(mixed.payouts[0].partageRefundCents, 0);
+  assert.equal(mixed.payouts[1].winCents, 3600);
+  assert.equal(mixed.payouts[2].partageRefundCents, 0);
+  assert.equal(mixed.payouts[3].partageRefundCents, 0);
+  assert.equal(mixed.payouts[4].partageRefundCents, 0);
+  assert.equal(mixed.payouts[4].winCents, 240); // voisins con 0: trío 2×12 × unidad 10
+  assert.equal(mixed.payouts[5].partageRefundCents, 100);
+  assert.equal(mixed.totalWinCents, 3600 + 240 + 100);
+  // En números distintos de 0 no hay reembolso; en 0 con apuesta impar se redondea hacia abajo.
+  assert.equal(evaluateBets([{ type: 'red', amountCents: 100 }], 1, { laPartage: true }).totalWinCents, 200);
+  assert.equal(evaluateBets([{ type: 'red', amountCents: 15 }], 0, { laPartage: true }).totalWinCents, 7);
+
+  // RTP teórico y simulado de chance simple con La Partage = 36,5/37 = 98,6486 %.
+  const theoretical = 36.5 / 37;
+  assert.ok(Math.abs(theoretical - 0.9865) < 0.001);
+  let total = 0;
+  for (let n = 0; n <= 36; n++) {
+    total += betMultiplier({ type: 'red' }, n) + (n === 0 ? 0.5 : 0);
+  }
+  assert.ok(Math.abs(total / 37 - theoretical) < 1e-12);
+  const randInt = (() => {
+    const next = mulberry32(20261214);
+    return (limit) => Math.floor(next() * limit);
+  })();
+  const simOn = simulateRouletteRtp({ type: 'red', spins: 100_000, randInt, laPartage: true });
+  assert.ok(Math.abs(simOn.measuredRtp - theoretical) <= 0.015, `RTP La Partage ${simOn.measuredRtp}`);
+  assert.ok(Math.abs(simOn.theoreticalRtp - theoretical) < 1e-12);
+  const simOff = simulateRouletteRtp({ type: 'red', spins: 100_000, randInt });
+  assert.ok(Math.abs(simOff.measuredRtp - 36 / 37) <= 0.015);
+
+  // End-to-end en dos servidores: La Partage ON y OFF con número forzado 0.
+  const dbPathOn = path.join(TMP_ROOT, 'partage-on.db');
+  const srvOn = await startServer({ dbPath: dbPathOn, env: { RULETA_TEST_HOOKS: '1', RULETA_TEST_FORCE_NUMBER: '0' } });
+  try {
+    const log = await login(srvOn.baseUrl, 'demo@demo.com', 'demo1234');
+    const cookie = log.cookie;
+    const before = snapshot(dbPathOn, 1);
+    const bets = [
+      { type: 'red', amountCents: 200 },
+      { type: 'black', amountCents: 100 },
+      { type: 'straight', value: 7, amountCents: 100 },
+      { type: 'split', numbers: [1, 2], amountCents: 100 },
+      { type: 'street', numbers: [0, 1, 2], amountCents: 100 },
+      { type: 'corner', numbers: [0, 1, 2, 3], amountCents: 100 },
+      { type: 'line', numbers: [1, 2, 3, 4, 5, 6], amountCents: 100 },
+    ];
+    const r = await postJson(srvOn.baseUrl, '/api/ruleta/spin', cookie, { bets, laPartage: true });
+    assert.equal(r.status, 200, r.text);
+    const p = r.payload;
+    assert.equal(p.number, 0);
+    assert.equal(p.laPartage, true);
+    assert.equal(p.betCents, 800);
+    assert.equal(p.partageRefundCents, 150);
+    assert.equal(p.totalWinCents, 150 + 1200 + 900);
+    assert.equal(p.balanceCents, before.total - 800 + 2250);
+    assert.equal(p.payouts[0].partageRefundCents, 100);
+    assert.equal(p.payouts[1].partageRefundCents, 50);
+    assert.equal(p.payouts[2].winCents, 0);
+    assert.equal(p.payouts[4].winCents, 1200);
+    assert.equal(p.payouts[5].winCents, 900);
+    assert.equal(p.payouts.reduce((a, x) => a + x.winCents + (x.partageRefundCents || 0), 0), p.totalWinCents);
+    const after = snapshot(dbPathOn, 1);
+    assert.equal(after.total, before.total - 800 + 2250);
+    const row = readDb(dbPathOn, (db) =>
+      db.prepare('SELECT total_bet, total_win FROM roulette_spins WHERE player_id = 1 ORDER BY id DESC LIMIT 1').get(),
+    );
+    assert.equal(row.total_bet, 800);
+    assert.equal(row.total_win, 2250);
+    // laPartage inválido → 400 sin tocar plata.
+    const bad = await postJson(srvOn.baseUrl, '/api/ruleta/spin', cookie, { bets, laPartage: 'yes' });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.payload?.error?.code, 'INVALID_BET');
+    assert.equal(snapshot(dbPathOn, 1).entries, after.entries);
+    assertLedgerHealthy(dbPathOn);
+  } finally {
+    await srvOn.stop();
+  }
+
+  const dbPathOff = path.join(TMP_ROOT, 'partage-off.db');
+  const srvOff = await startServer({ dbPath: dbPathOff, env: { RULETA_TEST_HOOKS: '1', RULETA_TEST_FORCE_NUMBER: '0' } });
+  try {
+    const log = await login(srvOff.baseUrl, 'demo@demo.com', 'demo1234');
+    const before = snapshot(dbPathOff, 1);
+    const r = await postJson(srvOff.baseUrl, '/api/ruleta/spin', log.cookie, {
+      bets: [{ type: 'red', amountCents: 200 }],
+      laPartage: false,
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.payload.partageRefundCents, 0);
+    assert.equal(r.payload.totalWinCents, 0);
+    assert.equal(r.payload.balanceCents, before.total - 200);
+    assertLedgerHealthy(dbPathOff);
+  } finally {
+    await srvOff.stop();
+  }
+});
+
+test('10. Ruleta: validación y pago de apuestas internas en /api/ruleta/spin', async () => {
+  const dbPath = path.join(TMP_ROOT, 'internas-invalid.db');
+  const srv = await startServer({ dbPath, env: { RULETA_TEST_HOOKS: '1', RULETA_TEST_FORCE_NUMBER: '2' } });
+  try {
+    const log = await login(srv.baseUrl, 'demo@demo.com', 'demo1234');
+    const before = snapshot(dbPath, 1);
+    const bad = [
+      [{ type: 'split', numbers: [1, 3], amountCents: 100 }],
+      [{ type: 'street', numbers: [0, 1, 3], amountCents: 100 }],
+      [{ type: 'corner', numbers: [1, 2, 3, 4], amountCents: 100 }],
+      [{ type: 'line', numbers: [2, 3, 4, 5, 6, 7], amountCents: 100 }],
+      [{ type: 'split', numbers: [1, 2], amountCents: 9 }],
+      [{ type: 'corner', amountCents: 100 }],
+    ];
+    for (const bets of bad) {
+      const r = await postJson(srv.baseUrl, '/api/ruleta/spin', log.cookie, { bets });
+      assert.equal(r.status, 400, JSON.stringify(bets));
+      assert.equal(r.payload?.error?.code, 'INVALID_BET');
+    }
+    const same = snapshot(dbPath, 1);
+    assert.equal(same.total, before.total);
+    assert.equal(same.entries, before.entries);
+    assert.equal(same.bets, before.bets);
+
+    const bets = [
+      { type: 'split', numbers: [1, 2], amountCents: 100 },
+      { type: 'street', numbers: [0, 1, 2], amountCents: 100 },
+      { type: 'corner', numbers: [1, 2, 4, 5], amountCents: 100 },
+      { type: 'line', numbers: [1, 2, 3, 4, 5, 6], amountCents: 100 },
+    ];
+    const r = await postJson(srv.baseUrl, '/api/ruleta/spin', log.cookie, { bets });
+    assert.equal(r.status, 200, r.text);
+    // Con el 2 pagan split (×18), street 0-1-2 (×12), corner 1-2-4-5 (×9) y line 1-6 (×6) = 4500.
+    assert.equal(r.payload.totalWinCents, 1800 + 1200 + 900 + 600);
+    assert.equal(r.payload.betCents, 400);
+    assert.equal(r.payload.payouts.length, 4);
+    assert.equal(r.payload.payouts[0].type, 'split');
+    assert.equal(r.payload.payouts[0].winCents, 1800);
+    assert.equal(r.payload.payouts[3].type, 'line');
+    assert.equal(r.payload.payouts[3].winCents, 600);
+    assert.equal(snapshot(dbPath, 1).total, before.total - 400 + 4500);
     assertLedgerHealthy(dbPath);
   } finally {
     await srv.stop();
