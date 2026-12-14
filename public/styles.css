@@ -9681,3 +9681,186 @@ body.rlt-track-mode .rlt-console-board .rlt-spin-col {
 @media (max-width:900px){.rlt-console-top{grid-template-rows:auto;height:auto;}.rlt-wheel-wrap{height:auto;align-self:center;}}
 
 @media (min-width:901px) and (max-height:840px){.rlt-console-top{height:clamp(150px,33dvh,240px);}}
+
+/* Pista como cinta ovalada continua de celdas pegadas */
+.rlt-racetrack-oval {
+  height: clamp(145px, 22dvh, 210px);
+}
+
+.rlt-racetrack-oval .rlt-track-rail {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.rlt-racetrack-oval svg .rlt-track-num,
+.rlt-racetrack-oval svg .rlt-track-num:hover,
+.rlt-racetrack-oval svg .rlt-track-num:focus {
+  position: static;
+  width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  transform: none;
+  transition: filter 0.12s ease, opacity 0.12s ease;
+  cursor: pointer;
+  outline: none;
+}
+
+.rlt-racetrack-oval svg .rlt-track-num:hover {
+  filter: brightness(1.18);
+}
+
+.rlt-racetrack-oval svg .rlt-track-num.is-red {
+  fill: #b91c1c;
+}
+
+.rlt-racetrack-oval svg .rlt-track-num.is-black {
+  fill: #101827;
+}
+
+.rlt-racetrack-oval svg .rlt-track-num.is-green {
+  fill: #15803d;
+}
+
+.rlt-racetrack-oval svg .rlt-track-num.is-call-covered,
+.rlt-racetrack-oval svg .rlt-track-num.has-chip {
+  stroke: #ffe38f;
+  stroke-width: 2.1;
+  filter: drop-shadow(0 0 4px rgba(255, 220, 120, 0.9));
+}
+
+.rlt-racetrack-oval svg .rlt-track-num.is-winning-number {
+  stroke: #ffffff;
+  stroke-width: 2.6;
+  filter: drop-shadow(0 0 6px #f5c451);
+}
+
+.rlt-racetrack-oval svg .rlt-track-num:focus-visible {
+  stroke: #ffe38f;
+  stroke-width: 2.4;
+}
+
+.rlt-track-label {
+  fill: #ffffff;
+  font-family: var(--font-display), 'Segoe UI', system-ui, sans-serif;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.42);
+  stroke-width: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.rlt-track-chip-dot {
+  fill: #ffe38f;
+  stroke: #3a270b;
+  stroke-width: 1.4;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+/* Centro de la pista: rectángulo redondeado segmentado y continuo */
+.rlt-racetrack-center {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 0;
+  max-width: calc(100% - 48px);
+  overflow: hidden;
+  border: 1.5px solid rgba(248, 231, 181, 0.85);
+  border-radius: 10px;
+  background: rgba(5, 28, 18, 0.94);
+  box-shadow: 0 8px 18px -10px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.rlt-track-call {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 96px;
+  min-height: 46px;
+  padding: 6px 12px;
+  border: 0;
+  border-right: 1px solid rgba(248, 231, 181, 0.55);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: #f8e7b5;
+  font-family: var(--font-display);
+  font-size: 0.68rem;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rlt-track-call:last-child {
+  border-right: 0;
+}
+
+.rlt-track-call em {
+  color: var(--gold-bright);
+  font-family: inherit;
+  font-size: 0.58rem;
+  font-style: normal;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.rlt-track-call:hover,
+.rlt-track-call:focus-visible {
+  border-color: rgba(248, 231, 181, 0.55);
+  background: rgba(245, 196, 81, 0.18);
+  color: #ffffff;
+  transform: none;
+  outline: none;
+}
+
+@media (min-width: 901px) and (max-height: 840px) {
+  .rlt-racetrack-oval {
+    height: clamp(142px, 22dvh, 190px);
+  }
+
+  .rlt-track-call {
+    min-width: 86px;
+    min-height: 38px;
+    padding: 4px 9px;
+    font-size: 0.6rem;
+  }
+
+  .rlt-track-call em {
+    font-size: 0.52rem;
+  }
+}
+
+@media (max-width: 900px) {
+  .rlt-racetrack-oval {
+    height: clamp(166px, 22dvh, 200px);
+  }
+
+  .rlt-racetrack-center {
+    max-width: calc(100% - 60px);
+  }
+
+  .rlt-track-call {
+    min-width: 78px;
+    min-height: 38px;
+    padding: 4px 8px;
+    font-size: 0.58rem;
+  }
+
+  .rlt-track-call em {
+    font-size: 0.5rem;
+  }
+}

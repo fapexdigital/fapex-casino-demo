@@ -3784,15 +3784,11 @@ function pageRuleta(user) {
             <div class="rlt-outside">${outsideHtml}</div>
             <div class="rlt-racetrack" id="rlt-racetrack" aria-label="Vista pista: números en el orden de la rueda">
               <div class="rlt-racetrack-oval" id="rlt-racetrack-oval">
-                <svg class="rlt-track-rail" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true">
-                  <rect x="8" y="8" width="984" height="284" rx="142" fill="rgba(3,18,11,0.5)" stroke="rgba(245,196,81,0.52)" stroke-width="5"/>
-                  <rect x="38" y="38" width="924" height="224" rx="112" fill="none" stroke="rgba(245,196,81,0.24)" stroke-width="2"/>
-                  <rect x="68" y="66" width="864" height="168" rx="84" fill="rgba(8,40,26,0.55)" stroke="rgba(0,0,0,0.45)" stroke-width="3"/>
-                </svg>
+                <svg class="rlt-track-rail" id="rlt-track-svg" viewBox="0 0 1000 180" preserveAspectRatio="none" aria-label="Cinta ovalada con los 37 números en orden de rueda"></svg>
                 <div class="rlt-racetrack-center">
-                  <button type="button" class="rlt-track-call" data-call="tiers" title="Tercios del cilindro · 6 fichas">TIER <em>6 fichas</em></button>
-                  <button type="button" class="rlt-track-call" data-call="orphelins" title="Huérfanos · 5 fichas">ORPHELINS <em>5 fichas</em></button>
-                  <button type="button" class="rlt-track-call" data-call="voisins" title="Vecinos del 0 · 9 fichas">VOISINS DU ZERO <em>9 fichas</em></button>
+                  <button type="button" class="rlt-track-call" data-call="tiers" title="Tercios del cilindro · 6 fichas"><span>TIER</span><em>6 fichas</em></button>
+                  <button type="button" class="rlt-track-call" data-call="orphelins" title="Huérfanos · 5 fichas"><span>ORPHELINS</span><em>5 fichas</em></button>
+                  <button type="button" class="rlt-track-call" data-call="voisins" title="Vecinos del 0 · 9 fichas"><span>VOISINS DU ZERO</span><em>9 fichas</em></button>
                 </div>
               </div>
               <div class="rlt-track-footer">
@@ -4016,6 +4012,7 @@ function pageRuleta(user) {
   var quickSpin = false;
   var laPartage = false;
   var tableView = 'felt';
+  var lastShownNumber = null;
   var comboButtons = []; // { btn, type, numbers, fixed }
   var NUMBET_LABEL = { split: 'Caballo', street: 'Calle', corner: 'Esquina', line: 'Línea' };
   var NUMBET_ODDS = { split: '17:1', street: '11:1', corner: '8:1', line: '5:1' };
@@ -4600,49 +4597,135 @@ function pageRuleta(user) {
 
   function buildRacetrack() {
     if (!trackOval) return;
-    var W = 1000, H = 300, left = 52, right = 948, top = 34, bottom = 266, R = 116, cy = 150;
-    var straight = (right - left) - 2 * R;
+    var svg = document.getElementById('rlt-track-svg');
+    if (!svg) return;
+    var W = trackOval.clientWidth || 1000;
+    var H = trackOval.clientHeight || 170;
+    if (W < 240) W = 1000;
+    if (H < 90) H = 170;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    var cy = H / 2;
+    var marginY = Math.max(5, H * 0.065);
+    var band = Math.min(44, Math.max(22, H * 0.19));
+    var half = band / 2;
+    var R = Math.max(22, (H - 2 * marginY - band) / 2);
+    var left = half + 8;
+    var right = W - half - 8;
+    var L = Math.max(40, (right - left) - 2 * R);
     var arc = Math.PI * R;
-    var total = 2 * straight + 2 * arc;
-    for (var i = 0; i < TRACK_ORDER.length; i++) {
-      var s = (i * total) / TRACK_ORDER.length;
-      var x, y, a, d;
-      if (s < straight) {
-        x = left + R + s;
-        y = top;
-      } else if (s < straight + arc) {
-        a = -Math.PI / 2 + ((s - straight) / arc) * Math.PI;
-        x = right - R + R * Math.cos(a);
-        y = cy + R * Math.sin(a);
-      } else if (s < 2 * straight + arc) {
-        d = s - straight - arc;
-        x = right - R - d;
-        y = bottom;
-      } else {
-        a = Math.PI / 2 + ((s - 2 * straight - arc) / arc) * Math.PI;
-        x = left + R + R * Math.cos(a);
-        y = cy + R * Math.sin(a);
+    var P = 2 * L + 2 * arc;
+    var step = P / TRACK_ORDER.length;
+
+    function pointAt(s, offset) {
+      s = ((s % P) + P) % P;
+      var rr = R + offset;
+      if (s < L) return [left + R + s, cy - R - offset];
+      if (s < L + arc) {
+        var a = -Math.PI / 2 + ((s - L) / arc) * Math.PI;
+        return [right - R + rr * Math.cos(a), cy + rr * Math.sin(a)];
       }
+      if (s < 2 * L + arc) {
+        var d = s - L - arc;
+        return [right - R - d, cy + R + offset];
+      }
+      var a2 = Math.PI / 2 + ((s - 2 * L - arc) / arc) * Math.PI;
+      return [left + R + rr * Math.cos(a2), cy + rr * Math.sin(a2)];
+    }
+
+    function stadiumPath(offset) {
+      var n = 220;
+      var d = '';
+      for (var i = 0; i < n; i++) {
+        var p = pointAt((i / n) * P, offset);
+        d += (i === 0 ? 'M' : 'L') + p[0].toFixed(2) + ' ' + p[1].toFixed(2) + ' ';
+      }
+      return d + 'Z';
+    }
+
+    function cellPath(s0, s1) {
+      var outer = [];
+      var inner = [];
+      var n = 10;
+      for (var i = 0; i <= n; i++) {
+        var s = s0 + ((s1 - s0) * i) / n;
+        outer.push(pointAt(s, half));
+      }
+      for (var j = n; j >= 0; j--) {
+        var s2 = s0 + ((s1 - s0) * j) / n;
+        inner.push(pointAt(s2, -half));
+      }
+      var d = '';
+      for (var a = 0; a < outer.length; a++) {
+        d += (a === 0 ? 'M' : 'L') + outer[a][0].toFixed(2) + ' ' + outer[a][1].toFixed(2) + ' ';
+      }
+      for (var b = 0; b < inner.length; b++) {
+        d += 'L' + inner[b][0].toFixed(2) + ' ' + inner[b][1].toFixed(2) + ' ';
+      }
+      return d + 'Z';
+    }
+
+    svg.appendChild(svgEl('path', {
+      d: stadiumPath(half + 5),
+      fill: 'rgba(3,18,11,0.55)',
+      stroke: 'rgba(245,196,81,0.58)',
+      'stroke-width': 2.4
+    }));
+    svg.appendChild(svgEl('path', {
+      d: stadiumPath(-half - 5),
+      fill: 'rgba(6,30,20,0.55)',
+      stroke: 'rgba(245,196,81,0.22)',
+      'stroke-width': 1.2
+    }));
+
+    var fontSize = Math.max(10, Math.min(14, band * 0.43));
+    for (var i = 0; i < TRACK_ORDER.length; i++) {
       var n = TRACK_ORDER[i];
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'rlt-track-num is-' + ballColor(n);
-      btn.setAttribute('data-bet-type', 'straight');
-      btn.setAttribute('data-bet-value', String(n));
-      btn.setAttribute('data-track-number', String(n));
-      btn.setAttribute('title', 'Pleno ' + n + ' · paga 35:1 · clic para sumar ficha');
-      btn.setAttribute('aria-label', 'Pleno al ' + n + ' en la pista');
-      btn.style.left = ((x / W) * 100).toFixed(2) + '%';
-      btn.style.top = ((y / H) * 100).toFixed(2) + '%';
-      var lbl = document.createElement('span');
-      lbl.className = 'rlt-num-label';
-      lbl.textContent = String(n);
-      var stack = document.createElement('span');
-      stack.className = 'rlt-stack';
-      stack.setAttribute('aria-hidden', 'true');
-      btn.appendChild(lbl);
-      btn.appendChild(stack);
-      trackOval.appendChild(btn);
+      var s0 = i * step;
+      var s1 = (i + 1) * step;
+      var mid = (i + 0.5) * step;
+      var color = n === 0 ? 'green' : (REDS.indexOf(n) !== -1 ? 'red' : 'black');
+      var cell = svgEl('path', {
+        class: 'rlt-track-num rlt-track-cell is-' + color + (lastShownNumber === n ? ' is-winning-number' : ''),
+        'data-bet-type': 'straight',
+        'data-bet-value': String(n),
+        'data-track-number': String(n),
+        d: cellPath(s0, s1),
+        fill: n === 0 ? '#15803d' : (color === 'red' ? '#b91c1c' : '#101827'),
+        stroke: 'rgba(248,231,181,0.55)',
+        'stroke-width': '1',
+        'stroke-linejoin': 'round',
+        tabindex: '0',
+        role: 'button',
+        'aria-label': 'Pleno al ' + n + ' en la pista'
+      });
+      var title = svgEl('title', {});
+      title.textContent = 'Pleno ' + n + ' · paga 35:1 · clic para sumar ficha';
+      cell.appendChild(title);
+      svg.appendChild(cell);
+
+      var c = pointAt(mid, 0);
+      var txt = svgEl('text', {
+        class: 'rlt-track-label',
+        x: c[0].toFixed(2),
+        y: c[1].toFixed(2),
+        'text-anchor': 'middle',
+        'dominant-baseline': 'central',
+        'font-size': fontSize.toFixed(1)
+      });
+      txt.textContent = String(n);
+      svg.appendChild(txt);
+
+      var dp = pointAt(mid, -half * 0.68);
+      svg.appendChild(svgEl('circle', {
+        class: 'rlt-track-chip-dot',
+        cx: dp[0].toFixed(2),
+        cy: dp[1].toFixed(2),
+        r: Math.max(2.4, band * 0.09).toFixed(2),
+        'data-track-dot': String(n),
+        opacity: '0'
+      }));
     }
   }
 
@@ -4654,7 +4737,12 @@ function pageRuleta(user) {
       b.classList.toggle('is-active', active);
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
-    if (tableView === 'felt') setTimeout(layoutZones, 40);
+    if (tableView === 'track') {
+      buildRacetrack();
+      renderBets();
+    } else {
+      setTimeout(layoutZones, 40);
+    }
   }
 
   function betCoverage(b) {
@@ -4911,7 +4999,13 @@ function pageRuleta(user) {
       var ck = cell.dataset.betType + ':' + (cell.dataset.betValue === undefined ? '' : cell.dataset.betValue);
       var amount = totals[ck] || 0;
       var stack = cell.querySelector('.rlt-stack');
-      if (!stack) continue;
+      if (!stack) {
+        var svgNum = cell.getAttribute ? cell.getAttribute('data-bet-value') : cell.dataset.betValue;
+        cell.classList.toggle('has-chip', amount > 0);
+        var dot = document.querySelector('#rlt-track-svg .rlt-track-chip-dot[data-track-dot="' + svgNum + '"]');
+        if (dot) dot.setAttribute('opacity', amount > 0 ? '1' : '0');
+        continue;
+      }
       stack.innerHTML = '';
       if (amount > 0) {
         var chip = document.createElement('span');
@@ -4940,14 +5034,15 @@ function pageRuleta(user) {
 
   function addBetFromCell(cell) {
     if (spinning || !cell) return;
-    var type = cell.dataset.betType;
+    var type = cell.dataset.betType || cell.getAttribute('data-bet-type');
     if (!type) return;
     if (bets.length >= CFG.maxBets) {
       showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
       return;
     }
     var bet = { type: type, amountCents: chipCents };
-    if (cell.dataset.betValue !== undefined) bet.value = Number(cell.dataset.betValue);
+    var valAttr = cell.dataset.betValue !== undefined ? cell.dataset.betValue : cell.getAttribute('data-bet-value');
+    if (valAttr !== null && valAttr !== undefined) bet.value = Number(valAttr);
     bets.push(bet);
     showError('');
     renderBets();
@@ -4955,9 +5050,10 @@ function pageRuleta(user) {
 
   function removeBetFromCell(cell) {
     if (spinning || !cell) return;
-    var type = cell.dataset.betType;
-    var hasValue = cell.dataset.betValue !== undefined;
-    var value = hasValue ? Number(cell.dataset.betValue) : undefined;
+    var type = cell.dataset.betType || cell.getAttribute('data-bet-type');
+    var rawVal = cell.dataset.betValue !== undefined ? cell.dataset.betValue : cell.getAttribute('data-bet-value');
+    var hasValue = rawVal !== null && rawVal !== undefined;
+    var value = hasValue ? Number(rawVal) : undefined;
     for (var i = bets.length - 1; i >= 0; i--) {
       if (bets[i].type === type && (!hasValue || bets[i].value === value)) {
         bets.splice(i, 1);
@@ -5165,6 +5261,7 @@ function pageRuleta(user) {
   }
 
   function clearResultForSpin() {
+    lastShownNumber = null;
     highlightWinningSector(null);
     highlightBoardNumber(null);
     resultBall.textContent = '—';
@@ -5214,6 +5311,7 @@ function pageRuleta(user) {
   }
 
   function showResult(payload) {
+    lastShownNumber = payload.number;
     highlightWinningSector(payload.number);
     highlightBoardNumber(payload.number);
     var colorLabel = payload.color === 'red' ? 'Rojo' : payload.color === 'black' ? 'Negro' : 'Verde';
@@ -5507,12 +5605,35 @@ function pageRuleta(user) {
   renderHistory();
   renderStats();
   loadHistory();
-  window.addEventListener('resize', layoutZones);
+  window.addEventListener('resize', function () {
+    layoutZones();
+    if (tableView === 'track') {
+      buildRacetrack();
+      renderBets();
+    }
+  });
   if (window.ResizeObserver && gridEl) {
-    var zoneObserver = new ResizeObserver(function () { layoutZones(); });
+    var zoneObserver = new ResizeObserver(function () {
+      if (tableView === 'felt') layoutZones();
+    });
     zoneObserver.observe(gridEl);
   }
-  setTimeout(layoutZones, 60);
+  if (window.ResizeObserver && trackOval) {
+    var trackObserver = new ResizeObserver(function () {
+      if (tableView === 'track' && trackOval.clientWidth > 0) {
+        buildRacetrack();
+        renderBets();
+      }
+    });
+    trackObserver.observe(trackOval);
+  }
+  setTimeout(function () {
+    layoutZones();
+    if (tableView === 'track') {
+      buildRacetrack();
+      renderBets();
+    }
+  }, 60);
 })();
 </script>`;
   return layout({ title: RULETA_GAME_NAME, user, body, active: 'ruleta' });

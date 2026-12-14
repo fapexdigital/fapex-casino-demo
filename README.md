@@ -608,8 +608,8 @@ apostado (`partageRefundCents` en cada payout y total; se acredita junto con los
 El panel muestra ``0 · La Partage: devuelve …``.
 
 **Controles y vistas de `/ruleta`:** consola con rueda SVG grande arriba, paño verde o **vista pista/racetrack**
-(óvalo con los 37 números en orden real de la rueda empezando en 10, zonas centrales Tier/Orphelins/Voisins
-Du Zero y chips abajo bajo el título VECINOS). Toggle **Paño | Pista** conserva las apuestas; indicador
+(cinta ovalada continua con los 37 números como celdas pegadas en orden real de la rueda empezando en 10,
+rectángulo central segmentado Tier/Orphelins/Voisins Du Zero y chips abajo bajo el título VECINOS). Toggle **Paño | Pista** conserva las apuestas; indicador
 **COBERTURA** (% de números distintos cubiertos sobre 37) y recuadro de límites (MIN $0,10 · MAX $50,00 ·
 MAX MESA $1.000,00) visibles en ambas vistas. Herramientas: **Deshacer**, **Borrar**, **Repetir**,
 **Giro rápido** (~0,8 s), **Pantalla completa**, **La Partage** y panel **Jugadas** (incluye neighbors/final).
