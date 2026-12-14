@@ -1,0 +1,51 @@
+# ============================================================================
+# Fapex Digital - Casino Demo | Caddyfile (HTTPS automatico con Let's Encrypt)
+# ============================================================================
+# Reverse proxy de 80/443 -> Node (server.mjs) escuchando en 127.0.0.1:3000.
+#
+# REQUIERE la variable de entorno DOMAIN, sin https:// y sin barra final:
+#     DOMAIN=fapex-demo.duckdns.org
+#
+# Con DOMAIN definido, Caddy:
+#   - pide y renueva el certificado HTTPS solo (Let's Encrypt),
+#   - redirige todo HTTP (80) a HTTPS (443),
+#   - pasa el trafico a 127.0.0.1:3000 (SSE incluido, sin buffer).
+#
+# install.sh deja DOMAIN en /etc/caddy/fapex.env y agrega un drop-in de systemd
+# (/etc/systemd/system/caddy.service.d/fapex-env.conf) con EnvironmentFile=.
+#
+# --- Uso SIN dominio (solo IP publica) --------------------------------------
+# Caddy NO emite certificados para una IP: con IP sola NO uses este archivo.
+# Se entra directo al server:      http://IP_PUBLICA:3000
+# (server.mjs hace listen(PORT) sin host => escucha en todas las interfaces;
+#  para que entre desde internet hay que abrir 3000/tcp en la Security List).
+# Si igual queres pasar por Caddy en HTTP plano, comenta los dos bloques de
+# abajo y descomenta este:
+#
+# :80 {
+# 	reverse_proxy 127.0.0.1:3000 {
+# 		flush_interval -1
+# 	}
+# }
+
+# --- Redireccion HTTP -> HTTPS -------------------------------------------------
+# Caddy ya redirige solo cuando hay un sitio con dominio; este bloque lo hace
+# explicito y con 308 permanente.
+http://{$DOMAIN} {
+	redir https://{$DOMAIN}{uri} permanent
+}
+
+# --- Sitio HTTPS ---------------------------------------------------------------
+{$DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:3000 {
+		# SSE del Crash en vivo: que no bufferee los eventos.
+		flush_interval -1
+	}
+
+	header {
+		# No publicar la version del servidor.
+		-Server
+	}
+}

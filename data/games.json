@@ -1,0 +1,570 @@
+[
+  {
+    "symbol": "vs20olympgate",
+    "name": "Gates of Olympus",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20olympgate.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20fruitsw",
+    "name": "Sweet Bonanza",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20fruitsw.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs10bbbonanza",
+    "name": "Big Bass Bonanza",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs10bbbonanza.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20doghouse",
+    "name": "The Dog House",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20doghouse.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20sugarrush",
+    "name": "Sugar Rush",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20sugarrush.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20starlight",
+    "name": "Starlight Princess",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20starlight.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs25wolfgold",
+    "name": "Wolf Gold",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs25wolfgold.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20fruitparty",
+    "name": "Fruit Party",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20fruitparty.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20doghousemh",
+    "name": "The Dog House Multihold",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs20doghousemh.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20starlightx",
+    "name": "Starlight Princess 1000",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20starlightx.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20olympx",
+    "name": "Gates of Olympus 1000",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20olympx.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs243lions",
+    "name": "5 Lions",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/vs243lions.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs5aztecgems",
+    "name": "Aztec Gems",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/vs5aztecgems.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20aztecgates",
+    "name": "Gates of Aztec",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/fallback/vs20aztecgates.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20gatotgates",
+    "name": "Gates of Gatot Kaca",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/fallback/vs20gatotgates.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20gatotfury",
+    "name": "Gatot Kaca's Fury",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/fallback/vs20gatotfury.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20procount",
+    "name": "Wisdom of Athena",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20procount.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20sbxmas",
+    "name": "Sweet Bonanza Xmas",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20sbxmas.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20bonzgold",
+    "name": "Bonanza Gold",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/fallback/vs20bonzgold.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20rhino",
+    "name": "Great Rhino",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20rhino.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20rhinoluxe",
+    "name": "Great Rhino Deluxe",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20rhinoluxe.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20kraken",
+    "name": "Release the Kraken",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20kraken.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20pistols",
+    "name": "Wild West Duels",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20pistols.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20midas",
+    "name": "The Hand of Midas",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20midas.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20sparta",
+    "name": "Shield Of Sparta",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20sparta.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20cashmachine",
+    "name": "Cash Box",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20cashmachine.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20candyblitz",
+    "name": "Candy Blitz",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20candyblitz.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20colcashzone",
+    "name": "Colossal Cash Zone",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20colcashzone.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20cleocatra",
+    "name": "Cleocatra",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20cleocatra.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20daydead",
+    "name": "Day of Dead",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20daydead.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20emptybank",
+    "name": "Empty the Bank",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20emptybank.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20excalibur",
+    "name": "Excalibur Unleashed",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20excalibur.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20farmfest",
+    "name": "Barn Festival",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20farmfest.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20forge",
+    "name": "Forge of Olympus",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20forge.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20goldfever",
+    "name": "Gems Bonanza",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20goldfever.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20gravity",
+    "name": "Gravity Bonanza",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20gravity.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20hercpeg",
+    "name": "Hercules and Pegasus",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20hercpeg.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20honey",
+    "name": "Honey Honey Honey",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20honey.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20leprechaun",
+    "name": "The Leprechaun Song",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20leprechaun.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20magicpot",
+    "name": "The Magic Cauldron",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20magicpot.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20nilefort",
+    "name": "Nile Fortune",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20nilefort.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20octobeer",
+    "name": "Octobeer Fortunes",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20octobeer.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20piggybank",
+    "name": "Piggy Bankers",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20piggybank.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20rainbowg",
+    "name": "Rainbow Gold",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20rainbowg.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20superlanche",
+    "name": "Monster Superlanche",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs20superlanche.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs10chkchase",
+    "name": "Chicken Chase",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs10chkchase.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs10txbigbass",
+    "name": "Big Bass Splash",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs10txbigbass.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs10bbextreme",
+    "name": "Big Bass Amazon Xtreme",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs10bbextreme.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs1024mahjwins",
+    "name": "Mahjong Wins",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/fallback/vs1024mahjwins.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs1024temuj",
+    "name": "Temujin Treasures",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs1024temuj.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs25mustang",
+    "name": "Mustang Gold",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs25mustang.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs25chilli",
+    "name": "Chilli Heat",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs25chilli.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs25hotfiesta",
+    "name": "Hot Fiesta",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs25hotfiesta.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs40wildwest",
+    "name": "Wild West Gold",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs40wildwest.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs4096bufking",
+    "name": "Buffalo King",
+    "provider": "Pragmatic Play",
+    "category": "Slots",
+    "cover": "/covers/vs4096bufking.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vswaysdogs",
+    "name": "The Dog House Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswaysdogs.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswaysrhino",
+    "name": "Great Rhino Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswaysrhino.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswayslions",
+    "name": "5 Lions Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswayslions.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswaysbbb",
+    "name": "Big Bass Bonanza Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswaysbbb.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswaysbufking",
+    "name": "Buffalo King Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswaysbufking.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswayschilheat",
+    "name": "Chilli Heat Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswayschilheat.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vswayswerewolf",
+    "name": "Curse of the Werewolf Megaways",
+    "provider": "Pragmatic Play",
+    "category": "Megaways",
+    "cover": "/covers/vswayswerewolf.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs5ultra",
+    "name": "Ultra Hold and Spin",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs5ultra.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs5littlegem",
+    "name": "Little Gem Hold and Spin",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs5littlegem.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs50jfmulthold",
+    "name": "Juicy Fruits Multihold",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs50jfmulthold.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs20hburnhs",
+    "name": "Hot to Burn Hold and Spin",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs20hburnhs.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs10bbhas",
+    "name": "Big Bass - Hold & Spinner",
+    "provider": "Pragmatic Play",
+    "category": "Hold & Spin",
+    "cover": "/covers/vs10bbhas.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "vs5hotburn",
+    "name": "Hot to Burn",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/vs5hotburn.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs7monkeys",
+    "name": "7 Monkeys",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/vs7monkeys.webp",
+    "rtp": null
+  },
+  {
+    "symbol": "cs5moneyroll",
+    "name": "Money Roll",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/fallback/cs5moneyroll.svg",
+    "rtp": null
+  },
+  {
+    "symbol": "vs3train",
+    "name": "Gold Train",
+    "provider": "Pragmatic Play",
+    "category": "Clásicos",
+    "cover": "/covers/vs3train.webp",
+    "rtp": null
+  }
+]

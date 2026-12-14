@@ -1,0 +1,7150 @@
+// Casino Demo — servidor único, sin dependencias externas.
+// node server.mjs  →  http://localhost:3000
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { openDatabase } from './src/db.mjs';
+import { createLedger, WalletError } from './src/ledger.mjs';
+import { loadWalletSecret, verifySignature, signBody, okResponse, errorResponse } from './src/wallet.mjs';
+import {
+  GAME_ID as OWN_GAME_ID,
+  GAME_NAME as OWN_GAME_NAME,
+  GAME_PROVIDER as OWN_GAME_PROVIDER,
+  MIN_BET_CENTS as OWN_GAME_MIN_BET,
+  MAX_BET_CENTS as OWN_GAME_MAX_BET,
+  SYMBOL_IDS as OWN_GAME_SYMBOL_IDS,
+  resolveRtp,
+  createGame,
+  spinResult,
+  payoutFor,
+  validateBet,
+} from './src/own-game.mjs';
+import {
+  GAME_ID as CRASH_GAME_ID,
+  GAME_NAME as CRASH_GAME_NAME,
+  MIN_BET_CENTS as CRASH_MIN_BET,
+  MAX_BET_CENTS as CRASH_MAX_BET,
+  HOUSE_EDGE as CRASH_HOUSE_EDGE,
+  GROWTH_K as CRASH_GROWTH_K,
+  validateBet as validateCrashBet,
+  generateSeed,
+  seedHash,
+  crashPointFromSeed,
+} from './src/crash.mjs';
+import {
+  GAME_ID as RULETA_GAME_ID,
+  GAME_NAME as RULETA_GAME_NAME,
+  RTP as RULETA_RTP,
+  MIN_CHIP_CENTS as RULETA_MIN_CHIP,
+  MAX_CHIP_CENTS as RULETA_MAX_CHIP,
+  MAX_BETS as RULETA_MAX_BETS,
+  BET_TYPES as RULETA_BET_TYPES,
+  WHEEL_ORDER as RULETA_WHEEL_ORDER,
+  RED_NUMBERS as RULETA_RED_NUMBERS,
+  colorOf as rouletteColorOf,
+  validateBets as validateRouletteBets,
+  evaluateBets as evaluateRouletteBets,
+  drawNumber as drawRouletteNumber,
+} from './src/ruleta.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+const DB_PATH = process.env.CASINO_DB ? path.resolve(process.env.CASINO_DB) : path.join(__dirname, 'casino.db');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_DIR = path.join(__dirname, 'data');
+const COVERS_DIR = path.join(PUBLIC_DIR, 'covers');
+const SECRET_PATH = path.join(__dirname, 'session.secret');
+const WALLET_SECRET_PATH = path.join(__dirname, 'wallet.secret');
+
+const COOKIE_NAME = 'demo_session';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 h
+const START_BALANCE = 100000; // centavos = USD 1.000,00 ficticios
+
+// Marca de trabajo: cambiando esta constante se actualiza el header, el logo,
+// el título de las páginas, el login y el pie. El logo SVG usa short/short2.
+const BRAND = {
+  name: 'Fapex Digital',
+  short: 'FAPEX',
+  short2: 'DIGITAL',
+  tagline: 'Casino Demo',
+  badge: 'DEMO',
+};
+
+// Catálogo de juegos. Vive en data/games.json y se lee una vez al arrancar.
+// Cada entrada: {symbol, name, provider, category, cover, rtp}
+const CATALOG_PATH = path.join(DATA_DIR, 'games.json');
+
+function loadCatalog() {
+  let raw;
+  try {
+    raw = fs.readFileSync(CATALOG_PATH, 'utf8');
+  } catch {
+    console.warn(`  Aviso: no se pudo leer ${CATALOG_PATH}`);
+    return [];
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    console.warn(`  Aviso: ${CATALOG_PATH} no es JSON válido (${err.message})`);
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (g) =>
+      g &&
+      typeof g.symbol === 'string' &&
+      /^[a-z0-9]+$/.test(g.symbol) &&
+      typeof g.name === 'string' &&
+      typeof g.cover === 'string' &&
+      g.cover.startsWith('/covers/'),
+  );
+}
+
+const GAMES = loadCatalog();
+const GAME_BY_SYMBOL = new Map(GAMES.map((g) => [g.symbol, g]));
+const HERO_GAME = GAMES[0] || null;
+const POPULAR_GAMES = GAMES.slice(0, 8);
+const CATEGORIES = [...new Set(GAMES.map((g) => g.category).filter(Boolean))];
+const PROVIDERS = [...new Set(GAMES.map((g) => g.provider).filter(Boolean))];
+
+// El juego corre en un iframe, en el modo demo público de Pragmatic Play.
+const DEMO_BASE = 'https://demogamesfree.pragmaticplay.net/gs2c/openGame.do';
+
+function demoUrl(symbol) {
+  const website = encodeURIComponent('https://localhost:3000');
+  return `${DEMO_BASE}?gameSymbol=${encodeURIComponent(symbol)}&websiteUrl=${website}&jurisdiction=99&lang=ES`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistencia                                                       */
+/* ------------------------------------------------------------------ */
+
+// openDatabase() abre SQLite y corre las migraciones versionadas:
+//   v1 → usuarios, sesiones y el historial viejo (transactions)
+//   v2 → motor de fichas (accounts, ledger_*, wallets, bets, admin_actions)
+// En la v2, el saldo que cada usuario tenía en users.balance_cents queda
+// registrado como asiento de apertura: no se pierde nada.
+const db = openDatabase(DB_PATH);
+const ledger = createLedger(db);
+const WALLET_SECRET = loadWalletSecret(WALLET_SECRET_PATH);
+
+// Juego propio "Frutas 3x3". El RTP sale de OWN_GAME_RTP (default 0.95) y el
+// peso de la campana se calibra para que el RTP teórico dé ese objetivo.
+const OWN_GAME_RTP_CFG = resolveRtp(process.env.OWN_GAME_RTP);
+if (OWN_GAME_RTP_CFG.warning) console.warn(`  Aviso: ${OWN_GAME_RTP_CFG.warning}`);
+const OWN_GAME = createGame(OWN_GAME_RTP_CFG.rtp);
+
+// Hooks SOLO para los tests de integración (falla de win a mitad de giro y
+// resultado forzado). Sin OWN_GAME_TEST_HOOKS=1 no hacen absolutamente nada.
+const OWN_GAME_TEST_HOOKS = process.env.OWN_GAME_TEST_HOOKS === '1';
+const OWN_GAME_TEST_FAIL_WIN = OWN_GAME_TEST_HOOKS && process.env.OWN_GAME_TEST_FAIL_WIN === '1';
+const OWN_GAME_TEST_FORCE_REELS = (() => {
+  if (!OWN_GAME_TEST_HOOKS) return null;
+  const raw = String(process.env.OWN_GAME_TEST_FORCE_REELS || '').trim();
+  if (!raw) return null;
+  const parts = raw.split(',').map((s) => s.trim());
+  if (parts.length !== 3 || !parts.every((p) => OWN_GAME_SYMBOL_IDS.includes(p))) {
+    console.warn('  Aviso: OWN_GAME_TEST_FORCE_REELS inválido; se ignora.');
+    return null;
+  }
+  return parts;
+})();
+
+// Hooks SOLO para los tests de integración de Crash y Ruleta (mismo patrón que
+// OWN_GAME_TEST_HOOKS). Sin las variables en 1 no hacen absolutamente nada.
+const CRASH_TEST_HOOKS = process.env.CRASH_TEST_HOOKS === '1';
+const CRASH_TEST_FAIL_WIN = CRASH_TEST_HOOKS && process.env.CRASH_TEST_FAIL_WIN === '1';
+const CRASH_TEST_FORCE_CRASH = (() => {
+  if (!CRASH_TEST_HOOKS) return null;
+  const raw = String(process.env.CRASH_TEST_FORCE_CRASH ?? '').trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) {
+    console.warn('  Aviso: CRASH_TEST_FORCE_CRASH inválido; se ignora.');
+    return null;
+  }
+  return Math.round(n * 100) / 100;
+})();
+const RULETA_TEST_HOOKS = process.env.RULETA_TEST_HOOKS === '1';
+const RULETA_TEST_FAIL_WIN = RULETA_TEST_HOOKS && process.env.RULETA_TEST_FAIL_WIN === '1';
+const RULETA_TEST_FORCE_NUMBER = (() => {
+  if (!RULETA_TEST_HOOKS) return null;
+  const raw = String(process.env.RULETA_TEST_FORCE_NUMBER ?? '').trim();
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw) || Number(raw) < 0 || Number(raw) > 36) {
+    console.warn('  Aviso: RULETA_TEST_FORCE_NUMBER inválido; se ignora.');
+    return null;
+  }
+  return Number(raw);
+})();
+
+// Puerto real donde escucha este server (se completa en listen()). La URL base
+// del wallet API para el juego propio sale de acá: no se hardcodea el puerto.
+let listeningPort = PORT;
+const walletBaseUrl = () =>
+  (process.env.OWN_GAME_WALLET_BASE_URL || `http://127.0.0.1:${listeningPort}`).replace(/\/+$/, '');
+
+// Secreto HMAC para firmar la cookie. Si no existe, se genera una vez y queda
+// en disco para que las sesiones sobrevivan a un reinicio del server.
+function loadSecret() {
+  try {
+    const raw = fs.readFileSync(SECRET_PATH, 'utf8').trim();
+    if (raw.length >= 64) return Buffer.from(raw, 'hex');
+  } catch {
+    /* no existe todavía */
+  }
+  const secret = crypto.randomBytes(32);
+  fs.writeFileSync(SECRET_PATH, secret.toString('hex'), { mode: 0o600 });
+  return secret;
+}
+const SECRET = loadSecret();
+
+/* ------------------------------------------------------------------ */
+/* Helpers de seguridad                                               */
+/* ------------------------------------------------------------------ */
+
+const nowIso = () => new Date().toISOString();
+
+// scrypt con salt aleatorio de 16 bytes → hash de 64 bytes en hex.
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyPassword(password, salt, expectedHex) {
+  try {
+    const expected = Buffer.from(expectedHex, 'hex');
+    const actual = crypto.scryptSync(password, salt, expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function signToken(token) {
+  return crypto.createHmac('sha256', SECRET).update(token).digest('hex');
+}
+
+function issueSession(userId) {
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso());
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  db.prepare('INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)').run(
+    token,
+    userId,
+    expiresAt,
+  );
+  const value = `${token}.${signToken(token)}`;
+  return `${COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_MS / 1000}`;
+}
+
+const clearCookie = `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+
+function parseCookies(header = '') {
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+// Valida firma HMAC (contra cookies inventadas) y después la fila en DB (contra
+// sesiones expiradas o revocadas por logout).
+function getSessionUser(req) {
+  const raw = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
+  if (!raw) return null;
+
+  const dot = raw.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const token = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const expected = signToken(token);
+
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+
+  const row = db.prepare('SELECT id, user_id, expires_at FROM sessions WHERE id = ?').get(token);
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
+    return null;
+  }
+
+  return (
+    db
+      .prepare(
+        `SELECT u.id, u.email, u.created_at, u.role, u.frozen,
+                COALESCE(w.real_cents, 0)  AS real_cents,
+                COALESCE(w.bonus_cents, 0) AS bonus_cents,
+                COALESCE(w.real_cents, 0) + COALESCE(w.bonus_cents, 0) AS balance_cents
+           FROM users u LEFT JOIN wallets w ON w.user_id = u.id
+          WHERE u.id = ?`,
+      )
+      .get(row.user_id) || null
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers de HTTP / HTML                                             */
+/* ------------------------------------------------------------------ */
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+const moneyFmt = new Intl.NumberFormat('es-AR', {
+  style: 'currency',
+  currency: 'USD',
+  minimumFractionDigits: 2,
+});
+const money = (cents) => moneyFmt.format(cents / 100);
+const pctFmt = new Intl.NumberFormat('es-AR', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const dateFmt = new Intl.DateTimeFormat('es-AR', {
+  dateStyle: 'short',
+  timeStyle: 'short',
+  timeZone: 'America/Argentina/Buenos_Aires',
+});
+const fmtDate = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '—' : dateFmt.format(d);
+};
+
+function send(res, status, body, headers = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  res.writeHead(status, {
+    'Content-Length': buf.length,
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    ...headers,
+  });
+  res.end(buf);
+}
+
+function html(res, status, body, headers = {}) {
+  send(res, status, body, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...headers,
+  });
+}
+
+function redirect(res, location, headers = {}) {
+  res.writeHead(303, { Location: location, 'Cache-Control': 'no-store', ...headers });
+  res.end();
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 64 * 1024) {
+        reject(new Error('payload demasiado grande'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readForm(req) {
+  const raw = await readBody(req);
+  return new URLSearchParams(raw.toString('utf8'));
+}
+
+// Body crudo: la firma HMAC se calcula sobre estos bytes exactos.
+async function readJsonBody(req) {
+  const raw = await readBody(req);
+  return { raw, text: raw.toString('utf8') };
+}
+
+function json(res, status, payload) {
+  return send(res, status, JSON.stringify(payload), {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/* ------------------------------------------------------------------ */
+/* Vistas                                                             */
+/* ------------------------------------------------------------------ */
+
+const esc = escapeHtml;
+
+/* ---------- Iconos SVG inline (propios, sin CDN) ---------- */
+const ICON_PATHS = {
+  home: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/>',
+  game: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9v6M12 9v6M16 9v6"/>',
+  wallet:
+    '<path d="M19 7V5.5A1.5 1.5 0 0 0 17.5 4h-12A2.5 2.5 0 0 0 3 6.5v11A2.5 2.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 18.5 8H5.5"/><path d="M16.5 13.2h.01"/>',
+  shield: '<path d="M12 3 4.5 6v5.5c0 4.6 3.2 8 7.5 9.5 4.3-1.5 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="m8.8 12 2.2 2.2 4.2-4.4"/>',
+  admin:
+    '<rect x="3" y="3" width="7.5" height="7.5" rx="1.8"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.8"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.8"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.8"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 20c1.2-3.6 4.2-5.5 8-5.5s6.8 1.9 8 5.5"/>',
+  users:
+    '<circle cx="9" cy="8" r="3.4"/><path d="M2.5 20c.9-3.2 3.4-5 6.5-5s5.6 1.8 6.5 5"/><path d="M16 5.2a3.4 3.4 0 0 1 0 6.6"/><path d="M18 15.3c1.9.6 3.1 2.2 3.5 4.7"/>',
+  logout: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="m15 16 4-4-4-4"/><path d="M19 12H9"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  trophy:
+    '<path d="M7 4h10v5a5 5 0 0 1-10 0V4Z"/><path d="M7 5H4v2a3 3 0 0 0 3 3M17 5h3v2a3 3 0 0 1-3 3"/><path d="M12 14v4"/><path d="M8 21h8"/><path d="M9 18h6v3H9z"/>',
+  lock: '<rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v2.5"/>',
+  play: '<path d="M8 5.5v13l11-6.5-11-6.5Z" fill="currentColor" stroke="none"/>',
+  'arrow-left': '<path d="M19 12H5"/><path d="m11 18-6-6 6-6"/>',
+  'arrow-right': '<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>',
+  'chevron-left': '<path d="m15 6-6 6 6 6"/>',
+  'chevron-right': '<path d="m9 6 6 6-6 6"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  alert: '<path d="M12 4 2.8 19.5h18.4L12 4Z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  gift:
+    '<rect x="3" y="8" width="18" height="5" rx="1.2"/><path d="M5 13v7h14v-7M12 8v12"/><path d="M12 8c-1.2-3.5-5.5-4-5.5-1.3C6.5 8.3 9 8 12 8Zm0 0c1.2-3.5 5.5-4 5.5-1.3C17.5 8.3 15 8 12 8Z"/>',
+  chart: '<path d="M4 4v16h16"/><path d="M8 16v-5M12.5 16V8M17 16v-3"/>',
+  download: '<path d="M12 4v11"/><path d="m7.5 11 4.5 4.5 4.5-4.5"/><path d="M5 20h14"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/>',
+  freeze: '<path d="M12 2v20M4 6l16 12M20 6 4 18"/><path d="m9 4 3 3 3-3M9 20l3-3 3 3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>',
+  sparkle: '<path d="M12 3l2 5.5L19.5 10 14 12l-2 5.5L10 12 4.5 10 10 8.5 12 3Z" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+  percent: '<path d="M19 5 5 19"/><circle cx="7.5" cy="7.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/>',
+  crash: '<path d="M3 17l6-6 4 4 7-8"/><path d="M14 7h6v6"/>',
+  roulette:
+    '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M18 6l-2 2M8 16l-2 2"/>',
+};
+
+function icon(name, cls = '') {
+  const paths = ICON_PATHS[name] || '';
+  return `<svg class="icon${cls ? ` ${cls}` : ''}" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths}</svg>`;
+}
+
+/* ---------- Marca: logo, header y layout base ---------- */
+const LOGO_MARK = `<svg class="logo-mark" viewBox="0 0 40 40" width="36" height="36" aria-hidden="true" focusable="false">
+        <rect x="1" y="1" width="38" height="38" rx="11" fill="#111827" stroke="#F5C451" stroke-width="1.6"/>
+        <path d="M12 31V9h16v4.6H17.4v3.9H26v4.5h-8.6V31H12Z" fill="#F5C451"/>
+        <circle cx="30" cy="30" r="3.4" fill="#22C55E"/>
+      </svg>`;
+
+function brandLogo({ href = '/', size = 'md' } = {}) {
+  // Logo de marca: wordmark recortado de fapex-logo.jpg (fapex-logo-crop.png, con alfa).
+  // Si la imagen no carga, onerror muestra el fallback con el wordmark SVG de siempre.
+  return `<a class="brand brand-${size}" href="${href}" aria-label="${esc(BRAND.name)} — ${esc(BRAND.tagline)}">
+      <img class="brand-logo" src="/public/own-covers/fapex-logo-crop.png" alt="${esc(BRAND.name)}" width="1065" height="350" decoding="async"
+           onerror="this.style.display='none';this.nextElementSibling.hidden=false;" />
+      <span class="brand-fallback" hidden>${LOGO_MARK}
+      <span class="brand-text">
+        <span class="brand-word">${esc(BRAND.short)}<span class="brand-word-2">${esc(BRAND.short2)}</span></span>
+        <span class="brand-tag">${esc(BRAND.tagline)}</span>
+      </span></span>
+    </a>`;
+}
+
+const NAV_ITEMS = [
+  { key: 'lobby', href: '/', label: 'Lobby', icon: 'home' },
+  { key: 'game', href: '/juego', label: 'Frutas 3x3', icon: 'game' },
+  { key: 'crash', href: '/crash', label: 'Crash', icon: 'crash' },
+  { key: 'ruleta', href: '/ruleta', label: 'Ruleta', icon: 'roulette' },
+  { key: 'wallet', href: '/wallet', label: 'Billetera', icon: 'wallet' },
+  { key: 'admin', href: '/admin', label: 'Admin', icon: 'admin', admin: true },
+  { key: 'audit', href: '/audit', label: 'Auditoría', icon: 'shield', admin: true },
+];
+
+function navLinks(user, active, cls) {
+  return NAV_ITEMS.filter((it) => !it.admin || user.role === 'admin')
+    .map((it) => {
+      const isActive =
+        active === it.key || (it.key === 'admin' && (active === 'reports' || active === 'user'));
+      return `<a class="${cls}${isActive ? ' is-active' : ''}" href="${it.href}"${
+        isActive ? ' aria-current="page"' : ''
+      }>${icon(it.icon)}<span>${it.label}</span></a>`;
+    })
+    .join('');
+}
+
+function avatarOf(user) {
+  const ch = String(user.email || '?').trim().charAt(0).toUpperCase() || '?';
+  return `<span class="avatar" aria-hidden="true">${esc(ch)}</span>`;
+}
+
+function topbar(user, active = '') {
+  return `
+  <header class="topbar">
+    <div class="topbar-inner">
+      ${brandLogo()}
+      <nav class="topnav" aria-label="Navegación principal">
+        ${navLinks(user, active, 'topnav-link')}
+      </nav>
+      <div class="topright">
+        <div class="balance-pill" title="Saldo ficticio">
+          ${icon('wallet', 'balance-ico')}
+          <span class="balance-label">Saldo</span>
+          <strong data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
+        </div>
+        <span class="user-chip" title="${esc(user.email)}">
+          ${avatarOf(user)}
+          <span class="user-email">${esc(user.email)}</span>
+        </span>
+        <form method="post" action="/logout" class="inline-form logout-form">
+          <button class="btn btn-ghost btn-sm" type="submit">${icon('logout')}<span>Salir</span></button>
+        </form>
+      </div>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="mobile-menu" aria-label="Abrir menú">
+        ${icon('menu')}
+      </button>
+    </div>
+    <div class="mobile-menu" id="mobile-menu" hidden>
+      <nav class="mobile-nav" aria-label="Navegación móvil">
+        ${navLinks(user, active, 'mobile-link')}
+      </nav>
+      <div class="mobile-foot">
+        <span class="user-chip" title="${esc(user.email)}">
+          ${avatarOf(user)}
+          <span class="user-email">${esc(user.email)}</span>
+        </span>
+        <form method="post" action="/logout" class="inline-form">
+          <button class="btn btn-ghost btn-sm" type="submit">${icon('logout')}<span>Salir</span></button>
+        </form>
+      </div>
+    </div>
+  </header>`;
+}
+
+function adminNav(active = '') {
+  const items = [
+    { key: 'dash', href: '/admin', label: 'Dashboard', icon: 'admin' },
+    { key: 'players', href: '/admin#jugadores', label: 'Jugadores', icon: 'users' },
+    { key: 'reports', href: '/admin/reports', label: 'Reportes', icon: 'chart' },
+    { key: 'audit', href: '/audit', label: 'Auditoría', icon: 'shield' },
+  ];
+  return `
+  <nav class="admin-nav" aria-label="Backoffice">
+    <span class="admin-nav-title">${icon('lock')} Backoffice</span>
+    <div class="admin-tabs">
+      ${items
+        .map(
+          (it) =>
+            `<a class="admin-tab${active === it.key ? ' is-active' : ''}" href="${it.href}"${
+              active === it.key ? ' aria-current="page"' : ''
+            }>${icon(it.icon)}<span>${it.label}</span></a>`,
+        )
+        .join('')}
+    </div>
+  </nav>`;
+}
+
+function layout({ title, user, body, bare = false, active = '' }) {
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0A0E17" />
+  <title>${esc(title)} · ${esc(BRAND.name)} — ${esc(BRAND.tagline)}</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/public/styles.css" />
+</head>
+<body${bare ? ' class="is-bare"' : ''}>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+  ${bare ? '' : topbar(user, active)}
+  <main class="wrap${bare ? ' wrap-bare' : ''}" id="main">${body}</main>
+  <footer class="foot">
+    <div class="foot-brand">${LOGO_MARK}<span>${esc(BRAND.name)} · ${esc(BRAND.tagline)}</span></div>
+    <span class="foot-legal">Demo educativa · dinero ficticio · no hay apuestas reales</span>
+    <span class="badge18">+18</span>
+  </footer>
+  <script src="/public/app.js" defer></script>
+</body>
+</html>`;
+}
+
+function authShell(title, subtitle, inner, opts = {}) {
+  const bullets = [
+    {
+      icon: 'game',
+      title: '71 juegos en modo demo',
+      text: 'Slots, Megaways, Hold & Spin y clásicos con portadas locales.',
+    },
+    {
+      icon: 'sparkle',
+      title: 'Frutas 3x3, Crash y Ruleta',
+      text: 'Juegos propios: cada giro y apuesta se debita y se paga contra tu billetera demo.',
+    },
+    {
+      icon: 'shield',
+      title: 'Backoffice y auditoría',
+      text: 'Ledger de doble entrada, roles y reportes listos para mostrar.',
+    },
+  ];
+  return layout({
+    title,
+    bare: true,
+    body: `
+    <section class="auth-split">
+      <aside class="auth-brand" aria-label="Presentación">
+        <div class="auth-brand-top">
+          ${brandLogo({ size: 'lg' })}
+          <span class="brand-badge">${esc(BRAND.badge)}</span>
+        </div>
+        <div class="auth-brand-copy">
+          <p class="eyebrow">${esc(BRAND.tagline)}</p>
+          <h2>Una plataforma de casino lista para mostrar.</h2>
+          <p class="muted">Interfaz oscura premium, juego propio con saldo real de demo y un backoffice serio para operar.</p>
+        </div>
+        <ul class="auth-bullets">
+          ${bullets
+            .map(
+              (b) =>
+                `<li>${icon(b.icon)}<div><strong>${b.title}</strong><span>${b.text}</span></div></li>`,
+            )
+            .join('')}
+        </ul>
+        <p class="auth-brand-foot">Saldo ficticio · +18 · Sin dinero real</p>
+      </aside>
+      <div class="auth-panel">
+        <div class="auth-card">
+          <p class="eyebrow">${esc(opts.eyebrow || 'Acceso')}</p>
+          <h1>${esc(title)}</h1>
+          <p class="muted auth-sub">${esc(subtitle)}</p>
+          ${inner}
+        </div>
+        <p class="auth-legal">Saldo ficticio de demostración. Sin depósitos, sin retiros, sin dinero real. <span class="badge18">+18</span></p>
+      </div>
+    </section>`,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Lobby: hero del juego propio + populares + catálogo con filtros    */
+/* ------------------------------------------------------------------ */
+
+const normName = (s) =>
+  String(s ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+function coverFallback(game) {
+  return `/covers/fallback/${game.symbol}.svg`;
+}
+
+// onerror de la portada: cae al SVG de respaldo generado para cada juego.
+const coverImg = (game, { lazy = true, cls = '' } = {}) => `<img
+        class="cover-img ${cls}"
+        src="${escapeHtml(game.cover)}"
+        alt="Portada de ${escapeHtml(game.name)}"
+        ${lazy ? 'loading="lazy"' : 'loading="eager"'}
+        decoding="async"
+        onload="this.classList.add('is-loaded')"
+        onerror="this.onerror=null;this.src='${escapeHtml(coverFallback(game))}'" />`;
+
+function tileCard(game, { rank = 0 } = {}) {
+  return `
+      <a class="tile${rank ? ' tile-rail' : ''}" href="/casino?game=${encodeURIComponent(game.symbol)}"
+         data-name="${escapeHtml(normName(game.name))}"
+         data-provider="${escapeHtml(game.provider)}"
+         data-category="${escapeHtml(game.category)}"
+         aria-label="${escapeHtml(game.name)} — ${escapeHtml(game.provider)} (demo)">
+        <div class="tile-art">
+          ${coverImg(game)}
+          ${rank ? `<span class="tile-rank" aria-hidden="true">#${rank}</span>` : ''}
+          <span class="tile-play" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg>
+          </span>
+        </div>
+        <div class="tile-meta">
+          <h3>${escapeHtml(game.name)}</h3>
+          <div class="tile-tags">
+            <span class="tile-provider">${escapeHtml(game.provider)}</span>
+            <span class="tile-cat">${escapeHtml(game.category)}</span>
+          </div>
+        </div>
+      </a>`;
+}
+
+const symbolImg = (id, size = 64, cls = 'sym') => `<img class="${cls}" src="/public/symbols/${encodeURIComponent(id)}.svg" alt="" width="${size}" height="${size}" draggable="false" />`;
+
+// Hero destacado del juego propio: es el único que mueve la billetera real.
+function ownGameHero(user) {
+  const rtpText = `${(OWN_GAME.rtp * 100).toFixed(2)} %`;
+  const heroReels = ['cereza', 'campana', 'cereza'];
+  return `
+  <section class="own-hero" aria-labelledby="own-hero-title">
+    <div class="own-hero-copy">
+      <div class="own-hero-top">
+        <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        <span class="badge badge-green">${icon('wallet')} Juega con tu saldo</span>
+      </div>
+      <p class="eyebrow">Hecho en casa · slot de 3 carretes</p>
+      <h2 id="own-hero-title">${escapeHtml(OWN_GAME_NAME)}</h2>
+      <p class="hero-lead">Tres carretes, una línea de pago y premios de hasta 20×. Cada giro se cobra y se paga contra tu billetera demo a través del wallet API firmado.</p>
+      <div class="hero-meta">
+        <span class="badge badge-provider">${icon('game')} ${escapeHtml(OWN_GAME_PROVIDER)}</span>
+        <span class="chip">3 carretes · 1 línea</span>
+        <span class="chip">RTP ${rtpText}</span>
+      </div>
+      <div class="hero-actions">
+        <a class="btn btn-primary btn-lg" href="/juego">${icon('play')} Jugar ahora</a>
+        <a class="btn btn-ghost btn-lg" href="/wallet">${icon('wallet')} Ver mi billetera</a>
+      </div>
+      <p class="own-hero-balance">${icon('wallet')}<span>Tu saldo disponible</span><strong class="num">${money(user.balance_cents)}</strong></p>
+    </div>
+    <div class="own-hero-art" aria-hidden="true">
+      <span class="own-hero-tag">Juego propio</span>
+      <div class="own-hero-slot">
+        <div class="own-hero-slot-top"><i></i><span>FRUTAS 3×3</span><i></i></div>
+        <div class="own-hero-reels">
+          ${heroReels.map((id) => `<span class="own-hero-reel">${symbolImg(id, 76)}</span>`).join('')}
+        </div>
+        <div class="own-hero-payline"></div>
+        <div class="own-hero-slot-bottom">${'<span></span>'.repeat(3)}<em>LÍNEA DE PAGO</em>${'<span></span>'.repeat(3)}</div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function heroBanner(game) {
+  if (!game) {
+    return `<div class="notice">${icon('info')}<span>No hay juegos en el catálogo (<code>data/games.json</code>).</span></div>`;
+  }
+  return `
+  <section class="feature-strip">
+    <div class="feature-art">
+      ${coverImg(game, { lazy: false })}
+      <span class="hero-banner-tag">Destacado</span>
+    </div>
+    <div class="feature-copy">
+      <p class="eyebrow">Juego destacado</p>
+      <h2>${escapeHtml(game.name)}</h2>
+      <p class="hero-meta">
+        <span class="badge badge-provider">${escapeHtml(game.provider)}</span>
+        <span class="chip">${escapeHtml(game.category)}</span>
+      </p>
+      <p class="muted">Abrilo en modo demo, directo desde el proveedor, sin instalar nada.</p>
+      <div class="hero-actions">
+        <a class="btn btn-ghost" href="/casino?game=${encodeURIComponent(game.symbol)}">${icon('play')} Jugar ahora</a>
+      </div>
+    </div>
+  </section>`;
+}
+
+function filtersBar() {
+  const providerChips = PROVIDERS.map(
+    (p) =>
+      `<button type="button" class="chip-btn" data-filter="provider" data-value="${escapeHtml(p)}">${escapeHtml(p)}</button>`,
+  ).join('');
+  const categoryChips = CATEGORIES.map(
+    (c) =>
+      `<button type="button" class="chip-btn" data-filter="category" data-value="${escapeHtml(c)}">${escapeHtml(c)}</button>`,
+  ).join('');
+  return `
+    <div class="filters">
+      <div class="filter-group">
+        <span class="filter-label">Proveedor</span>
+        <div class="filter-chips">
+          <button type="button" class="chip-btn is-active" data-filter="provider" data-value="">Todos</button>
+          ${providerChips}
+        </div>
+      </div>
+      <div class="filter-group">
+        <span class="filter-label">Categoría</span>
+        <div class="filter-chips">
+          <button type="button" class="chip-btn is-active" data-filter="category" data-value="">Todas</button>
+          ${categoryChips}
+        </div>
+      </div>
+    </div>`;
+}
+
+// Accesos a los tres juegos propios (los únicos que mueven la billetera real).
+function ownGamesShowcase() {
+  const frutasRtp = `${(OWN_GAME.rtp * 100).toFixed(2)} %`;
+  const ruletaRtp = `${(RULETA_RTP * 100).toFixed(2).replace('.', ',')} %`;
+  const crashRtp = `${((1 - CRASH_HOUSE_EDGE) * 100).toFixed(0)} %`;
+  return `
+  <div class="section-head" id="juegos-propios">
+    <div>
+      <p class="eyebrow">Hechos en casa</p>
+      <h2>Juegos propios <span class="count">3</span></h2>
+    </div>
+    <span class="muted small">Saldo real de la demo · wallet API firmado · resultados del servidor</span>
+  </div>
+  <div class="own-cards">
+    <a class="own-card" href="/juego" aria-label="Jugar Frutas 3x3 con saldo real de la demo">
+      <span class="own-card-art own-card-art-frutas" aria-hidden="true">
+        ${symbolImg('cereza', 44)}${symbolImg('campana', 54)}${symbolImg('uva', 44)}
+      </span>
+      <span class="own-card-top">
+        <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        <span class="badge badge-green">${icon('wallet')} Saldo real</span>
+      </span>
+      <h3>Frutas 3x3</h3>
+      <p class="muted small">Slot de 3 carretes y 1 línea: tres iguales pagan hasta 20× y dos iguales devuelven la apuesta.</p>
+      <span class="own-card-meta">
+        <span class="chip">RTP ${frutasRtp}</span>
+        <span class="chip">3 carretes</span>
+      </span>
+      <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
+    </a>
+
+    <a class="own-card" href="/crash" aria-label="Jugar Crash con saldo real de la demo">
+      <span class="own-card-art own-card-art-crash own-card-art-cover" aria-hidden="true">
+        <img class="own-card-art-bg" src="/public/own-covers/crash-preview.webp" alt="" loading="lazy" decoding="async" />
+        <img class="own-card-art-title" src="/public/own-covers/crash-title.webp" alt="" loading="lazy" decoding="async" />
+        <span class="own-card-art-tag">2.00×</span>
+      </span>
+      <span class="own-card-top">
+        <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        <span class="badge badge-green">${icon('wallet')} Saldo real</span>
+      </span>
+      <h3>Crash</h3>
+      <p class="muted small">El multiplicador sube desde 1,00× y explota en un punto que decide el servidor. Cobrá antes del crash.</p>
+      <span class="own-card-meta">
+        <span class="chip">RTP ≈ ${crashRtp}</span>
+        <span class="chip">${money(CRASH_MIN_BET)} a ${money(CRASH_MAX_BET)}</span>
+      </span>
+      <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
+    </a>
+
+    <a class="own-card" href="/ruleta" aria-label="Jugar Ruleta europea con saldo real de la demo">
+      <span class="own-card-art own-card-art-ruleta" aria-hidden="true">
+        <span class="own-card-ball">0</span>
+        <span class="own-card-ball is-red">17</span>
+        <span class="own-card-ball is-black">32</span>
+        <span class="own-card-ball is-red">3</span>
+      </span>
+      <span class="own-card-top">
+        <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        <span class="badge badge-green">${icon('wallet')} Saldo real</span>
+      </span>
+      <h3>Ruleta europea</h3>
+      <p class="muted small">37 números, un solo cero. Pleno 35:1, docenas y columnas 2:1, chances simples 1:1.</p>
+      <span class="own-card-meta">
+        <span class="chip">RTP ${ruletaRtp} %</span>
+        <span class="chip">37 números</span>
+      </span>
+      <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
+    </a>
+  </div>`;
+}
+
+function pageLobby(user) {
+  const body = `
+  <section class="lobby-head">
+    <div>
+      <p class="eyebrow">Lobby</p>
+      <h1>Hola, <span class="accent">${escapeHtml(user.email.split('@')[0])}</span></h1>
+      <p class="muted">Tenés <strong class="pos num">${money(user.balance_cents)}</strong> ficticios para probar el flujo. Nada de esto es dinero real.</p>
+    </div>
+    <div class="hero-stats">
+      <div class="stat"><span>Saldo</span><strong class="num">${money(user.balance_cents)}</strong></div>
+      <div class="stat"><span>Juegos</span><strong class="num">${GAMES.length}</strong></div>
+      <div class="stat"><span>Moneda</span><strong>USD demo</strong></div>
+    </div>
+  </section>
+
+  ${ownGameHero(user)}
+
+  ${ownGamesShowcase()}
+
+  <div class="alert alert-info pragma-notice" role="note">
+    ${icon('info')}
+    <span><strong>Aviso:</strong> Los juegos de Pragmatic corren en modo demo del proveedor: su saldo de juego NO es tu billetera.</span>
+  </div>
+
+  ${heroBanner(HERO_GAME)}
+
+  <p class="demo-line">Modo demo · saldo ficticio · +18</p>
+
+  ${
+    POPULAR_GAMES.length
+      ? `<div class="section-head">
+    <div>
+      <p class="eyebrow">Selección</p>
+      <h2>Populares</h2>
+    </div>
+    <div class="section-tools">
+      <span class="muted small">Los 8 más jugados del catálogo</span>
+      <div class="rail-btns">
+        <button type="button" class="rail-btn" data-rail-btn="pop-rail" data-dir="prev" aria-label="Ver populares anteriores">${icon('chevron-left')}</button>
+        <button type="button" class="rail-btn" data-rail-btn="pop-rail" data-dir="next" aria-label="Ver más populares">${icon('chevron-right')}</button>
+      </div>
+    </div>
+  </div>
+  <div class="rail" id="pop-rail" tabindex="0" aria-label="Juegos populares">
+    ${POPULAR_GAMES.map((g, i) => tileCard(g, { rank: i + 1 })).join('')}
+  </div>`
+      : ''
+  }
+
+  <div class="section-head" id="juegos">
+    <div>
+      <p class="eyebrow">Catálogo</p>
+      <h2>Todos los juegos <span class="count" id="game-count">${GAMES.length}</span></h2>
+    </div>
+    <span class="muted small">${GAMES.length} juegos jugables en modo demo</span>
+  </div>
+
+  ${filtersBar()}
+
+  <div class="catalog-toolbar">
+    <label class="search">
+      ${icon('search')}
+      <input id="game-search" type="search" placeholder="Buscar por nombre…" autocomplete="off"
+             aria-label="Buscar juego por nombre" />
+    </label>
+    <span class="muted small" id="filter-summary"></span>
+  </div>
+
+  <div class="game-grid" id="game-grid">
+    ${GAMES.map((g) => tileCard(g)).join('')}
+  </div>
+
+  <div class="empty-state" id="empty-state" hidden>
+    ${icon('search')}
+    <strong>Sin resultados</strong>
+    <p>No hay juegos con ese nombre. Probá con otra palabra o limpiá los filtros.</p>
+  </div>
+
+<script>
+(function () {
+  var grid = document.getElementById('game-grid');
+  if (!grid) return;
+  var tiles = Array.prototype.slice.call(grid.querySelectorAll('.tile'));
+  var search = document.getElementById('game-search');
+  var chips = Array.prototype.slice.call(document.querySelectorAll('.chip-btn'));
+  var countEl = document.getElementById('game-count');
+  var empty = document.getElementById('empty-state');
+  var summary = document.getElementById('filter-summary');
+  var state = { q: '', provider: '', category: '' };
+
+  function norm(s) {
+    return (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+  }
+
+  function render() {
+    var q = norm(state.q.trim());
+    var shown = 0;
+    for (var i = 0; i < tiles.length; i++) {
+      var t = tiles[i];
+      var okQ = !q || t.dataset.name.indexOf(q) !== -1;
+      var okP = !state.provider || t.dataset.provider === state.provider;
+      var okC = !state.category || t.dataset.category === state.category;
+      var visible = okQ && okP && okC;
+      t.hidden = !visible;
+      if (visible) shown++;
+    }
+    if (countEl) countEl.textContent = String(shown);
+    if (empty) empty.hidden = shown > 0;
+    if (summary) {
+      var bits = [];
+      if (state.q.trim()) bits.push('"' + state.q.trim() + '"');
+      if (state.provider) bits.push(state.provider);
+      if (state.category) bits.push(state.category);
+      summary.textContent = bits.length ? 'Filtrando por ' + bits.join(' · ') : '';
+    }
+  }
+
+  if (search) {
+    search.addEventListener('input', function () {
+      state.q = search.value;
+      render();
+    });
+    search.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        search.value = '';
+        state.q = '';
+        render();
+      }
+    });
+  }
+
+  chips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      var key = chip.dataset.filter;
+      state[key] = chip.dataset.value;
+      chips.forEach(function (other) {
+        if (other.dataset.filter === key) other.classList.toggle('is-active', other === chip);
+      });
+      render();
+    });
+  });
+
+  render();
+})();
+</script>`;
+  return layout({ title: 'Lobby', user, body, active: 'lobby' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Login y registro                                                   */
+/* ------------------------------------------------------------------ */
+
+function pageLogin({ error = '', email = '' } = {}) {
+  return authShell(
+    'Entrar',
+    'Usá tu email y contraseña para acceder a tu cuenta demo.',
+    `
+    ${error ? `<div class="alert alert-error" role="alert">${icon('alert')}<span>${escapeHtml(error)}</span></div>` : ''}
+    <form method="post" action="/login" class="form" novalidate>
+      <label class="field">
+        <span class="field-label">Email</span>
+        <input type="email" name="email" value="${escapeHtml(email)}" placeholder="vos@ejemplo.com" autocomplete="username" required autofocus />
+      </label>
+      <label class="field">
+        <span class="field-label">Contraseña</span>
+        <input type="password" name="password" placeholder="••••••••" autocomplete="current-password" required />
+      </label>
+      <button class="btn btn-primary btn-block btn-lg" type="submit">Entrar ${icon('arrow-right')}</button>
+    </form>
+    <p class="form-foot">¿No tenés cuenta? <a href="/register">Registrate</a></p>
+    <div class="demo-creds">
+      <p class="demo-creds-title">${icon('info')} Cuentas de prueba</p>
+      <p>Jugador: <code>demo@demo.com</code> / <code>demo1234</code></p>
+      <p>Admin: <code>admin@demo.com</code> / <code>admin1234</code></p>
+    </div>`,
+    { eyebrow: 'Acceso' },
+  );
+}
+
+function pageRegister({ error = '', email = '' } = {}) {
+  return authShell(
+    'Crear cuenta',
+    'Email y contraseña de al menos 6 caracteres. Arrancás con USD 1.000 ficticios.',
+    `
+    ${error ? `<div class="alert alert-error" role="alert">${icon('alert')}<span>${escapeHtml(error)}</span></div>` : ''}
+    <form method="post" action="/register" class="form" novalidate>
+      <label class="field">
+        <span class="field-label">Email</span>
+        <input type="email" name="email" value="${escapeHtml(email)}" placeholder="vos@ejemplo.com" autocomplete="username" required autofocus />
+      </label>
+      <label class="field">
+        <span class="field-label">Contraseña</span>
+        <input type="password" name="password" placeholder="Mínimo 6 caracteres" autocomplete="new-password" minlength="6" required />
+      </label>
+      <button class="btn btn-primary btn-block btn-lg" type="submit">Crear cuenta y entrar ${icon('arrow-right')}</button>
+    </form>
+    <p class="form-foot">¿Ya tenés cuenta? <a href="/login">Entrá</a></p>
+    <div class="demo-creds">
+      <p class="demo-creds-title">${icon('gift')} Bono de bienvenida</p>
+      <p>Al registrarte se acreditan <strong>USD 1.000,00 ficticios</strong> como asiento de apertura en tu billetera.</p>
+    </div>`,
+    { eyebrow: 'Nueva cuenta' },
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Casino de terceros (iframe demo)                                   */
+/* ------------------------------------------------------------------ */
+
+function pageCasino(user, game) {
+  const body = `
+  <section class="casino-head">
+    <div class="casino-head-left">
+      <a class="btn btn-ghost btn-sm" href="/">${icon('arrow-left')} Volver al lobby</a>
+      <div class="casino-title">
+        <h1>${escapeHtml(game.name)}</h1>
+        <p class="casino-badges">
+          <span class="badge badge-provider">${escapeHtml(game.provider)}</span>
+          <span class="chip">${escapeHtml(game.category)}</span>
+        </p>
+      </div>
+    </div>
+    <div class="casino-head-right">
+      <div class="balance-pill" title="Saldo ficticio">
+        ${icon('wallet', 'balance-ico')}
+        <span class="balance-label">Saldo demo</span>
+        <strong class="num">${money(user.balance_cents)}</strong>
+      </div>
+      <span class="badge18">+18</span>
+    </div>
+  </section>
+
+  <p class="demo-warning">${icon('info')} Modo demo · saldo ficticio · +18. Ninguna apuesta afecta tu saldo ni genera dinero real.</p>
+
+  <div class="frame-shell">
+    <div class="frame-bar">
+      <span class="frame-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="frame-title">${escapeHtml(game.name)} <span class="muted">· ${escapeHtml(game.provider)}</span></span>
+      <span class="badge badge-gold">${icon('info')} Saldo demo del proveedor</span>
+    </div>
+    <iframe
+      class="game-frame"
+      src="${escapeHtml(demoUrl(game.symbol))}"
+      title="${escapeHtml(game.name)} — ${escapeHtml(game.provider)} (demo)"
+      allowfullscreen
+      referrerpolicy="no-referrer"
+      loading="eager"></iframe>
+  </div>
+
+  <p class="fineprint center">
+    El juego se carga directo desde el proveedor. El crédito que ves adentro es el de su modo demo,
+    no el de tu cuenta de ${escapeHtml(BRAND.name)}. Símbolo: <code>${escapeHtml(game.symbol)}</code>.
+  </p>`;
+  return layout({ title: game.name, user, body, active: 'lobby' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Juego propio: Frutas 3x3                                           */
+/* ------------------------------------------------------------------ */
+
+function pageOwnGame(user) {
+  const symJson = JSON.stringify(
+    Object.fromEntries(
+      OWN_GAME.table.map((s) => [
+        s.id,
+        { name: s.name, pay3: s.pay3, icon: `/public/symbols/${s.id}.svg` },
+      ]),
+    ),
+  ).replaceAll('<', '\\u003c');
+  const initialReels = ['cereza', 'limon', 'campana'];
+  const rtpPct = `${(OWN_GAME.rtp * 100).toFixed(2)} %`;
+  const payRows = [...OWN_GAME.table]
+    .sort((a, b) => b.pay3 - a.pay3)
+    .map(
+      (s) => `<tr>
+        <td><span class="own-pay-sym">${symbolImg(s.id, 34)}</span><span class="own-pay-name">${escapeHtml(s.name)}</span></td>
+        <td class="num">×${s.pay3}</td>
+        <td class="num">${(s.prob * 100).toFixed(2)} %</td>
+      </tr>`,
+    )
+    .join('');
+  const chipMoney = (cents) => `$${(cents / 100).toFixed(2).replace('.', ',')}`;
+  const quickBets = [10, 50, 100, 500, 1000]
+    .map(
+      (c) =>
+        `<button type="button" class="chip-btn quick-bet${c === 100 ? ' is-active' : ''}" data-cents="${c}">${chipMoney(c)}</button>`,
+    )
+    .join('');
+  const reelHtml = initialReels
+    .map((id) => {
+      const s = OWN_GAME.table.find((t) => t.id === id);
+      return `<div class="own-reel" data-reel="${escapeHtml(id)}" data-symbol="${escapeHtml(id)}">
+          <span class="own-reel-sym" role="img" aria-label="${escapeHtml(s.name)}"><img src="/public/symbols/${escapeHtml(id)}.svg" alt="" width="112" height="112" draggable="false" /></span>
+        </div>`;
+    })
+    .join('');
+
+  const body = `
+  <section class="casino-head own-head">
+    <div class="casino-head-left">
+      <a class="btn btn-ghost btn-sm" href="/">${icon('arrow-left')} Volver al lobby</a>
+      <div class="casino-title">
+        <h1>${escapeHtml(OWN_GAME_NAME)}</h1>
+        <p class="casino-badges">
+          <span class="badge badge-provider">${icon('game')} ${escapeHtml(OWN_GAME_PROVIDER)}</span>
+          <span class="chip">3 carretes · 1 línea</span>
+          <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        </p>
+      </div>
+    </div>
+    <div class="casino-head-right">
+      <div class="balance-pill balance-pill-lg" title="Saldo real de tu billetera">
+        ${icon('wallet', 'balance-ico')}
+        <span class="balance-label">Saldo real</span>
+        <strong id="game-balance" class="num" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
+      </div>
+      <span class="badge18">+18</span>
+    </div>
+  </section>
+
+  <div class="own-banner" role="note">
+    ${icon('shield')}
+    <div>
+      <strong>Juego propio. Este SÍ usa tu saldo real de la demo. RTP configurable.</strong>
+      <span class="own-banner-meta">Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} · Apuesta ${money(OWN_GAME_MIN_BET)} a ${money(OWN_GAME_MAX_BET)}</span>
+    </div>
+  </div>
+
+  <div class="own-layout">
+    <section class="card own-stage">
+      <div class="own-machine">
+        <div class="own-machine-top" aria-hidden="true">
+          <span class="own-lights">${'<i></i>'.repeat(5)}</span>
+          <span class="own-machine-title">FRUTAS <em>3×3</em></span>
+          <span class="own-lights">${'<i></i>'.repeat(5)}</span>
+        </div>
+        <div class="own-window">
+          <div class="own-reels" id="reels" aria-live="polite">${reelHtml}</div>
+          <div class="own-payline" aria-hidden="true"></div>
+        </div>
+        <div class="own-machine-base" aria-hidden="true">
+          <span class="own-vent"></span>
+          <span class="own-machine-brand"><em>LÍNEA DE PAGO</em> · ${escapeHtml(BRAND.short)} ${escapeHtml(BRAND.short2)}</span>
+          <span class="own-vent"></span>
+        </div>
+      </div>
+
+      <div class="own-result-wrap">
+        <span class="own-result-label">${icon('trophy')} Último premio</span>
+        <div class="own-result" id="result" role="status" aria-live="polite">Elegí tu apuesta y girá los carretes.</div>
+      </div>
+      <div class="alert alert-error own-error" id="spin-error" role="alert" hidden></div>
+
+      <form class="own-controls" id="spin-form" novalidate>
+        <div class="own-quick-wrap">
+          <span class="filter-label">Apuesta rápida</span>
+          <div class="own-quick" role="group" aria-label="Apuestas rápidas">${quickBets}</div>
+        </div>
+        <div class="own-bet-row">
+          <label class="own-bet-label">
+            <span class="field-label">Apuesta (USD)</span>
+            <span class="own-bet-input">
+              <span class="own-bet-cur" aria-hidden="true">$</span>
+              <input id="bet-input" name="bet" inputmode="decimal" autocomplete="off" value="1.00"
+                     aria-label="Monto de apuesta en USD" />
+            </span>
+          </label>
+          <button class="btn btn-primary btn-spin" id="spin-btn" type="submit">GIRAR</button>
+        </div>
+      </form>
+      <p class="fineprint center">
+        Apuesta mínima ${money(OWN_GAME_MIN_BET)} · máxima ${money(OWN_GAME_MAX_BET)} · tope de premio 50× la apuesta.
+        El resultado lo sortea el servidor; el cliente solo pide el giro.
+      </p>
+    </section>
+
+    <aside class="own-side">
+      <div class="card own-history-card">
+        <div class="section-head tight">
+          <h2>${icon('clock')} Últimos giros</h2>
+          <span class="muted small" id="history-count">0 de 10</span>
+        </div>
+        <ul class="own-history" id="history">
+          <li class="muted small own-history-empty">Todavía no giraste en esta sesión.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="section-head tight">
+          <h2>Tabla de premios</h2>
+          <span class="muted small">3 iguales</span>
+        </div>
+        <div class="table-scroll">
+          <table class="table own-paytable">
+            <thead><tr><th>Símbolo</th><th class="num">Paga</th><th class="num">Prob./carrete</th></tr></thead>
+            <tbody>${payRows}</tbody>
+          </table>
+        </div>
+        <p class="fineprint">
+          Dos iguales devuelven la apuesta (×1). Tres distintos no pagan. RTP teórico ${rtpPct}
+          (configurable con <code>OWN_GAME_RTP</code>).
+        </p>
+      </div>
+    </aside>
+  </div>
+
+<script>
+(function () {
+  var SYMBOLS = ${symJson};
+  var SYMBOL_IDS = Object.keys(SYMBOLS);
+  var MIN_BET = ${OWN_GAME_MIN_BET};
+  var MAX_BET = ${OWN_GAME_MAX_BET};
+  var SPIN_MS = 900;
+
+  var reelsEl = document.getElementById('reels');
+  var reelEls = Array.prototype.slice.call(reelsEl.querySelectorAll('.own-reel'));
+  var form = document.getElementById('spin-form');
+  var input = document.getElementById('bet-input');
+  var btn = document.getElementById('spin-btn');
+  var errorEl = document.getElementById('spin-error');
+  var resultEl = document.getElementById('result');
+  var historyEl = document.getElementById('history');
+  var historyCount = document.getElementById('history-count');
+  var balanceEls = [
+    document.getElementById('game-balance'),
+    document.querySelector('.topbar .balance-pill strong')
+  ].filter(Boolean);
+  var quickBtns = Array.prototype.slice.call(document.querySelectorAll('.quick-bet'));
+  var spinning = false;
+  var history = [];
+
+  var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
+  function money(cents) { return moneyFmt.format(cents / 100); }
+
+  function parseBetToCents(raw) {
+    var s = String(raw == null ? '' : raw).trim().replace(',', '.');
+    var m = /^(\\d{1,6})(?:\\.(\\d{1,2}))?$/.exec(s);
+    if (!m) return null;
+    var frac = (m[2] || '').padEnd(2, '0');
+    return Number(m[1]) * 100 + Number(frac);
+  }
+
+  function setBalance(cents) {
+    for (var i = 0; i < balanceEls.length; i++) {
+      balanceEls[i].textContent = money(cents);
+      if (balanceEls[i].dataset.balanceCents !== undefined) {
+        balanceEls[i].dataset.balanceCents = String(cents);
+      }
+    }
+  }
+
+  function showError(message) {
+    if (!message) {
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+      return;
+    }
+    errorEl.innerHTML = '';
+    var ico = document.createElement('span');
+    ico.className = 'alert-ico';
+    ico.setAttribute('aria-hidden', 'true');
+    ico.innerHTML = '${icon('alert').replaceAll("'", "\\'")}';
+    var txt = document.createElement('span');
+    txt.textContent = message;
+    errorEl.appendChild(ico);
+    errorEl.appendChild(txt);
+    errorEl.hidden = false;
+  }
+
+  function setReelSym(reel, id) {
+    var sym = SYMBOLS[id] || SYMBOLS[SYMBOL_IDS[0]];
+    var span = reel.querySelector('.own-reel-sym');
+    var img = span.querySelector('img');
+    if (!img) {
+      img = document.createElement('img');
+      img.alt = '';
+      img.width = 112;
+      img.height = 112;
+      img.draggable = false;
+      span.appendChild(img);
+    }
+    if (img.getAttribute('src') !== sym.icon) img.setAttribute('src', sym.icon);
+    span.setAttribute('aria-label', sym.name);
+    reel.setAttribute('data-symbol', id);
+  }
+
+  function paintReels(ids) {
+    for (var i = 0; i < reelEls.length; i++) setReelSym(reelEls[i], ids[i]);
+  }
+
+  function setHighlight(win) {
+    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.toggle('is-win', !!win);
+  }
+
+  var shuffleTimer = null;
+  function startShuffle() {
+    reelsEl.classList.add('is-spinning');
+    setHighlight(false);
+    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.add('is-spinning');
+    // Animación puramente visual: el resultado final lo decide el server.
+    shuffleTimer = setInterval(function () {
+      for (var j = 0; j < reelEls.length; j++) {
+        var id = SYMBOL_IDS[Math.floor(Math.random() * SYMBOL_IDS.length)];
+        setReelSym(reelEls[j], id);
+      }
+    }, 70);
+  }
+
+  function stopShuffle() {
+    if (shuffleTimer) clearInterval(shuffleTimer);
+    shuffleTimer = null;
+    reelsEl.classList.remove('is-spinning');
+    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.remove('is-spinning');
+  }
+
+  function delay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function setBusy(busy) {
+    spinning = busy;
+    btn.disabled = busy;
+    input.disabled = busy;
+    for (var i = 0; i < quickBtns.length; i++) quickBtns[i].disabled = busy;
+    if (busy) {
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'GIRANDO…';
+    } else {
+      btn.removeAttribute('aria-busy');
+      btn.textContent = 'GIRAR';
+    }
+  }
+
+  function renderHistory() {
+    historyEl.innerHTML = '';
+    historyCount.textContent = history.length + ' de 10';
+    if (!history.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted small own-history-empty';
+      empty.textContent = 'Todavía no giraste en esta sesión.';
+      historyEl.appendChild(empty);
+      return;
+    }
+    history.forEach(function (h) {
+      var li = document.createElement('li');
+      li.className = 'own-history-item' + (h.winCents > 0 ? ' is-win' : '');
+      var reelsSpan = document.createElement('span');
+      reelsSpan.className = 'own-history-reels';
+      h.reels.forEach(function (id) {
+        var sym = SYMBOLS[id];
+        var img = document.createElement('img');
+        img.className = 'own-history-sym';
+        img.src = sym ? sym.icon : '';
+        img.alt = sym ? sym.name : '?';
+        img.width = 22;
+        img.height = 22;
+        reelsSpan.appendChild(img);
+      });
+      var detail = document.createElement('span');
+      detail.className = 'own-history-detail';
+      var time = h.at.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      detail.textContent = 'Apuesta ' + money(h.betCents) + ' · ' +
+        (h.winCents > 0 ? 'ganó ' + money(h.winCents) : 'sin premio') + ' · ' + time;
+      li.appendChild(reelsSpan);
+      li.appendChild(detail);
+      historyEl.appendChild(li);
+    });
+  }
+
+  function addHistory(p) {
+    history.unshift({ reels: p.reels, betCents: p.betCents, winCents: p.winCents, at: new Date() });
+    if (history.length > 10) history.length = 10;
+    renderHistory();
+  }
+
+  async function spin() {
+    if (spinning) return;
+    showError('');
+    var betCents = parseBetToCents(input.value);
+    if (betCents === null || betCents < MIN_BET || betCents > MAX_BET) {
+      showError('Apuesta inválida: tiene que estar entre ' + money(MIN_BET) + ' y ' + money(MAX_BET) +
+        ' (por ejemplo 0,10 o 5,00).');
+      return;
+    }
+
+    setBusy(true);
+    resultEl.classList.remove('is-win');
+    resultEl.textContent = 'Girando…';
+    startShuffle();
+    var started = Date.now();
+    var httpOk = false;
+    var payload = null;
+    try {
+      var res = await fetch('/api/own-game/spin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ betCents: betCents })
+      });
+      httpOk = res.ok;
+      try { payload = await res.json(); } catch (e) { payload = null; }
+    } catch (e) {
+      payload = { error: { code: 'NETWORK', message: 'No se pudo conectar con el servidor. Probá de nuevo.' } };
+    }
+
+    var elapsed = Date.now() - started;
+    if (elapsed < SPIN_MS) await delay(SPIN_MS - elapsed);
+    stopShuffle();
+    setBusy(false);
+
+    if (!httpOk || !payload || payload.error) {
+      var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el giro.' };
+      var msg = err.code === 'INSUFFICIENT_FUNDS'
+        ? 'Saldo insuficiente para esta apuesta.'
+        : (err.message || 'No se pudo completar el giro.');
+      showError(msg);
+      resultEl.textContent = 'Sin giro.';
+      if (payload && Number.isInteger(payload.balanceCents)) setBalance(payload.balanceCents);
+      return;
+    }
+
+    paintReels(payload.reels);
+    setHighlight(payload.winCents > 0);
+    setBalance(payload.balanceCents);
+    if (payload.winCents > 0) {
+      resultEl.textContent = '¡Ganaste ' + money(payload.winCents) + '!';
+      resultEl.classList.add('is-win');
+    } else {
+      resultEl.textContent = 'Sin premio esta vez.';
+    }
+    addHistory(payload);
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    spin();
+  });
+
+  for (var i = 0; i < quickBtns.length; i++) {
+    quickBtns[i].addEventListener('click', function (ev) {
+      var cents = Number(ev.currentTarget.dataset.cents);
+      input.value = (cents / 100).toFixed(2);
+      for (var j = 0; j < quickBtns.length; j++) {
+        quickBtns[j].classList.toggle('is-active', quickBtns[j] === ev.currentTarget);
+      }
+      showError('');
+    });
+  }
+
+  input.addEventListener('input', function () {
+    for (var j = 0; j < quickBtns.length; j++) quickBtns[j].classList.remove('is-active');
+  });
+
+  renderHistory();
+})();
+</script>`;
+  return layout({ title: OWN_GAME_NAME, user, body, active: 'game' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Juego propio: Crash                                                */
+/* ------------------------------------------------------------------ */
+
+function pageCrash(user) {
+  const cfgJson = JSON.stringify({
+    minBet: CRASH_MIN_BET,
+    maxBet: CRASH_MAX_BET,
+    k: CRASH_MULTI_K,
+    waitMs: CRASH_MULTI_WAIT_MS,
+    crashedMs: CRASH_MULTI_CRASHED_MS,
+  }).replaceAll('<', '\\u003c');
+  const rtpPct = `${((1 - CRASH_HOUSE_EDGE) * 100).toFixed(0)} %`;
+  const rtpShort = `${((1 - CRASH_HOUSE_EDGE) * 100).toFixed(0)}%`;
+  const chipMoney = (cents) => `$${(cents / 100).toFixed(2).replace('.', ',')}`;
+  const quickBets = [10, 50, 100, 500, 1000]
+    .map(
+      (c) =>
+        `<button type="button" class="chip-btn quick-bet${c === 100 ? ' is-active' : ''}" data-cents="${c}" aria-pressed="${c === 100 ? 'true' : 'false'}">${chipMoney(c)}</button>`,
+    )
+    .join('');
+
+  const body = `
+  <div class="crash-shell">
+  <section class="crash-arena" id="crash-arena" aria-label="Mesa de Crash multijugador">
+    <div class="crash-screen" id="crash-screen" data-state="idle">
+      <div class="crash-sky" aria-hidden="true">
+        <span class="crash-sky-bg"></span>
+        <span class="crash-sky-tint"></span>
+        <span class="crash-nebula"></span>
+        <span class="crash-stars crash-stars-a"></span>
+        <span class="crash-stars crash-stars-b"></span>
+        <span class="crash-stars crash-stars-c"></span>
+      </div>
+      <canvas id="crash-canvas" class="crash-canvas" aria-hidden="true"></canvas>
+      <div class="crash-vignette" aria-hidden="true"></div>
+
+      <div class="crash-pad" id="crash-pad" aria-hidden="true">
+        <img class="crash-pad-img" src="/public/own-covers/crash-base-clean.png" alt="" draggable="false" decoding="async" />
+        <span class="pad-led l1"></span><span class="pad-led l2"></span><span class="pad-led l3"></span><span class="pad-led l4"></span>
+        <span class="pad-led l5"></span><span class="pad-led l6"></span><span class="pad-led l7"></span><span class="pad-led l8"></span>
+        <span class="pad-puff p1"></span><span class="pad-puff p2"></span><span class="pad-puff p3"></span><span class="pad-puff p4"></span><span class="pad-puff p5"></span>
+        <span class="pad-glow"></span>
+      </div>
+
+      <div class="crash-liftoff" id="crash-liftoff" aria-hidden="true">
+        <span class="lift-puff lp1"></span><span class="lift-puff lp2"></span><span class="lift-puff lp3"></span>
+        <span class="lift-puff lp4"></span><span class="lift-puff lp5"></span><span class="lift-puff lp6"></span>
+        <span class="lift-fire"></span>
+      </div>
+
+      <div class="crash-auto-flag" id="crash-auto-flag" aria-hidden="true" hidden>
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4"/><path d="M5 5h13l-3 4 3 4H5"/></svg>
+        <span id="crash-auto-flag-label">AUTO 2.00×</span>
+      </div>
+
+      <div class="crash-headline" id="crash-headline" aria-hidden="true">ESPERANDO EL SIGUIENTE VUELO</div>
+      <div class="crash-count" id="crash-count" aria-hidden="true"></div>
+
+      <div class="crash-ship is-idle" id="crash-ship" aria-hidden="true">
+        <img class="crash-ship-img" id="crash-ship-img" src="/public/own-covers/crash-ship-clean.png" alt="" draggable="false" decoding="async" />
+        <span class="crash-flame"><i></i><i></i><i></i></span>
+        <svg class="crash-ship-svg" viewBox="0 0 120 64" role="presentation" focusable="false">
+          <defs>
+            <linearGradient id="crHull" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#f8fafc"/><stop offset="45%" stop-color="#cbd5e1"/><stop offset="100%" stop-color="#64748b"/>
+            </linearGradient>
+            <linearGradient id="crWing" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#334155"/>
+            </linearGradient>
+            <linearGradient id="crGold" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#c9972b"/><stop offset="55%" stop-color="#ffe08a"/><stop offset="100%" stop-color="#f5c451"/>
+            </linearGradient>
+            <linearGradient id="crGlass" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#e0f2fe"/><stop offset="45%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#1d4ed8"/>
+            </linearGradient>
+          </defs>
+          <path d="M52 30 L24 8 L40 10 L74 28 Z" fill="#475569"/>
+          <path d="M52 30 L24 8 L29 12 L56 29 Z" fill="url(#crGold)" opacity="0.9"/>
+          <path d="M52 34 L16 57 L35 57 L76 40 Z" fill="url(#crWing)"/>
+          <path d="M52 34 L16 57 L21 57 L57 36 Z" fill="url(#crGold)"/>
+          <rect x="6" y="25" width="14" height="14" rx="4" fill="#0f172a" stroke="#64748b" stroke-width="1.5"/>
+          <rect x="6" y="28" width="4" height="8" rx="2" fill="#fdba74"/>
+          <path d="M14 32 C 30 20, 62 18, 90 24 C 101 26.5, 110 29.5, 120 32 C 110 34.5, 101 37.5, 90 40 C 62 46, 30 44, 14 32 Z" fill="url(#crHull)" stroke="#0f172a" stroke-width="1" stroke-opacity="0.35"/>
+          <path d="M22 35 C 42 43, 72 43, 98 36 C 76 45.5, 42 45, 22 35 Z" fill="#0f172a" opacity="0.45"/>
+          <path d="M22 31 C 42 27, 68 26.5, 100 31 L 101 33.4 C 68 29.4, 42 30, 22 33.8 Z" fill="url(#crGold)"/>
+          <path d="M62 23.6 C 72 20.4, 84 22, 91 28.2 C 83 29.4, 72 29.4, 64 27.4 Z" fill="url(#crGlass)" stroke="#0f172a" stroke-width="0.8" stroke-opacity="0.4"/>
+          <path d="M68 23.2 C 74 22.2, 80 23.2, 85 25.8 C 79 25, 73 25, 68 25 Z" fill="#ffffff" opacity="0.7"/>
+          <path d="M103 28.6 L120 32 L103 35.6 Z" fill="url(#crGold)"/>
+          <path d="M42 31.5 l9 -0.6 M42 35 l9 0.8" stroke="#0f172a" stroke-width="1.3" stroke-linecap="round" opacity="0.45"/>
+          <circle cx="33" cy="32" r="2.2" fill="#0f172a" opacity="0.55"/>
+        </svg>
+      </div>
+
+      <div class="crash-boom" id="crash-boom" aria-hidden="true">
+        <img class="crash-boom-img" id="crash-boom-img" src="/public/own-covers/crash-explosion-clean.png" alt="" draggable="false" decoding="async" />
+        <span class="crash-boom-ring"></span>
+        <span class="crash-boom-ring crash-boom-ring2"></span>
+        <span class="crash-boom-core"></span>
+        <svg class="crash-boom-burst" viewBox="0 0 100 100" width="150" height="150">
+          <defs>
+            <radialGradient id="crBoomG" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fffbeb"/><stop offset="35%" stop-color="#fde047"/><stop offset="68%" stop-color="#fb923c"/><stop offset="100%" stop-color="#ef4444" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <path d="M50 3 L60 33 L89 16 L70 43 L97 50 L70 57 L89 84 L60 67 L50 97 L40 67 L11 84 L30 57 L3 50 L30 43 L11 16 L40 33 Z" fill="url(#crBoomG)" stroke="#fecaca" stroke-width="1.4" stroke-linejoin="round"/>
+        </svg>
+        <i class="crash-boom-spark s1"></i><i class="crash-boom-spark s2"></i><i class="crash-boom-spark s3"></i><i class="crash-boom-spark s4"></i><i class="crash-boom-spark s5"></i>
+        <i class="crash-boom-spark s6"></i><i class="crash-boom-spark s7"></i><i class="crash-boom-spark s8"></i><i class="crash-boom-spark s9"></i><i class="crash-boom-spark s10"></i>
+      </div>
+
+      <div class="crash-flash" id="crash-flash" aria-hidden="true"></div>
+      <span class="crash-offline" id="crash-offline" hidden>Reconectando con la sala…</span>
+
+      <div class="crash-zenith" id="crash-zenith">
+        <div class="crash-rays" aria-hidden="true"></div>
+        <div class="crash-planet-big" aria-hidden="true"><span class="crash-planet-ring"></span><span class="crash-planet-body"></span></div>
+        <div class="crash-overlay">
+          <span class="crash-status" id="crash-status">Conectando…</span>
+          <strong class="crash-mult" id="crash-mult">1.00×</strong>
+          <span class="crash-sub" id="crash-sub">Cargando la sala…</span>
+        </div>
+      </div>
+
+      <div class="crash-stage-info">
+        <h1 class="crash-info-title"><img src="/public/own-covers/crash-title.webp" alt="${escapeHtml(CRASH_GAME_NAME)}" width="1376" height="768" /></h1>
+        <span class="crash-info-aviso">${icon('shield')} Juego propio · usa tu saldo real de la demo · RTP ${rtpShort}</span>
+        <span class="crash-info-limits">Apuesta ${money(CRASH_MIN_BET)} – ${money(CRASH_MAX_BET)} · Ronda compartida · El servidor sortea el crash antes de arrancar</span>
+      </div>
+
+      <div class="crash-stage-tools" role="group" aria-label="Controles del escenario">
+        <button type="button" class="crash-tool" id="crash-sound" aria-pressed="true" aria-label="Sonido del juego" title="Sonido">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a5 5 0 0 1 0 7"/><path d="M18.6 6a8.5 8.5 0 0 1 0 12"/></svg>
+          <span class="crash-tool-slash" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="crash-tool" id="crash-fair-tool" aria-expanded="false" aria-controls="crash-fair-pop" aria-label="Provably fair: verificar la ronda" title="Provably fair">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.4-2.9 8.2-7 9.5C7.9 19.2 5 15.4 5 11V6l7-3z"/><path d="M9 12l2.2 2.2L15.5 10"/></svg>
+        </button>
+        <button type="button" class="crash-tool" id="crash-help-btn" aria-expanded="false" aria-controls="crash-help" aria-label="Cómo jugar a Crash" title="Ayuda">
+          <span class="crash-tool-glyph" aria-hidden="true">?</span>
+        </button>
+        <button type="button" class="crash-tool" id="crash-fullscreen" aria-pressed="false" aria-label="Pantalla completa" title="Pantalla completa">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5"/><path d="M15 4h5v5"/><path d="M20 15v5h-5"/><path d="M9 20H4v-5"/></svg>
+        </button>
+      </div>
+
+      <div class="crash-help" id="crash-help" role="dialog" aria-label="Cómo jugar a Crash" hidden>
+        <h3>Cómo jugar a Crash multijugador</h3>
+        <ul>
+          <li>Todos comparten la misma ronda. Mientras corre la cuenta regresiva (<strong>fase de apuestas</strong>) elegí el monto y tocá <strong>APOSTAR</strong>.</li>
+          <li>Cuando la nave despega arranca la <strong>fase en vuelo</strong>: el multiplicador sube con el reloj del servidor. Tocá <strong>COBRAR</strong> antes del crash y ganás <code>apuesta × multiplicador</code>.</li>
+          <li>El <strong>auto-cobro</strong> se ejecuta en el servidor al llegar al objetivo (1,01× a 1000×). Si activás los dos, cobra en el primero que se alcance.</li>
+          <li><strong>Provably fair:</strong> antes de arrancar se publica el hash SHA-256 del seed; al crashear se revela la seed. Desde acá podés verificar el hash y el punto de crash.</li>
+          <li>Si no apostaste, mirás la ronda igual. Los jugadores con etiqueta <em>demo</em> son bots de ambiente y no mueven el saldo real.</li>
+        </ul>
+      </div>
+
+      <div class="crash-fairbar" id="crash-fairbar">
+        <span id="crash-fair-text">Hash: —</span>
+        <button type="button" class="crash-fair-link" id="crash-fair-btn" aria-expanded="false" aria-controls="crash-fair-pop">Provably fair</button>
+      </div>
+
+      <div class="crash-fair-pop" id="crash-fair-pop" role="dialog" aria-label="Provably fair de la ronda" hidden>
+        <h3>Provably fair</h3>
+        <dl class="crash-fair-list">
+          <dt>Hash SHA-256 (compromiso público)</dt>
+          <dd><code id="crash-fair-hash">—</code></dd>
+          <dt>Seed (se revela al crashear)</dt>
+          <dd><code id="crash-fair-seed">—</code></dd>
+          <dt>Punto de crash</dt>
+          <dd><strong id="crash-fair-cp">—</strong></dd>
+        </dl>
+        <button type="button" class="btn btn-primary btn-sm crash-fair-verify" id="crash-fair-verify-btn" disabled>Esperando la seed…</button>
+        <p class="crash-fair-result" id="crash-fair-result" aria-live="polite"></p>
+      </div>
+    </div>
+
+    <div class="crash-deck" id="crash-deck">
+      <div class="crash-deck-grid">
+        <div class="crash-panel crash-panel-auto" id="crash-auto-box">
+          <div class="crash-panel-head">
+            <h2>Auto-cobro</h2>
+            <span class="muted small">Opcional · lo ejecuta el servidor</span>
+          </div>
+          <div class="crash-auto-row" id="crash-auto-row1">
+            <label class="crash-auto-toggle">
+              <input type="checkbox" id="crash-auto" />
+              <span class="crash-switch" aria-hidden="true"></span>
+              <span class="crash-auto-title">Cobrar automáticamente a</span>
+            </label>
+            <span class="own-bet-input crash-auto-field">
+              <input id="crash-auto-target" inputmode="decimal" autocomplete="off" value="2.00" aria-label="Multiplicador objetivo de cobro automático" />
+              <span class="own-bet-suffix" aria-hidden="true">×</span>
+            </span>
+          </div>
+          <div class="crash-auto-row" id="crash-auto-row2">
+            <label class="crash-auto-toggle">
+              <input type="checkbox" id="crash-auto2" />
+              <span class="crash-switch" aria-hidden="true"></span>
+              <span class="crash-auto-title">Cobrar si llega antes a</span>
+            </label>
+            <span class="own-bet-input crash-auto-field">
+              <input id="crash-auto-target2" inputmode="decimal" autocomplete="off" value="1.50" aria-label="Segundo multiplicador objetivo de cobro automático" />
+              <span class="own-bet-suffix" aria-hidden="true">×</span>
+            </span>
+          </div>
+          <p class="muted small crash-auto-hint" id="crash-auto-hint">Se cobra solo al llegar al objetivo. Si el crash llega antes, perdés la apuesta.</p>
+        </div>
+
+        <div class="crash-panel crash-panel-bet">
+          <div class="crash-stats" role="group" aria-label="Resumen de la ronda">
+            <div class="crash-stat">
+              <span class="crash-stat-label">Saldo</span>
+              <strong class="crash-stat-value" id="crash-saldo">${money(user.balance_cents)}</strong>
+            </div>
+            <div class="crash-stat">
+              <span class="crash-stat-label">Ganancia potencial</span>
+              <strong class="crash-stat-value" id="crash-potential">—</strong>
+            </div>
+            <div class="crash-stat">
+              <span class="crash-stat-label">Última ganancia</span>
+              <strong class="crash-stat-value" id="crash-last-win">—</strong>
+            </div>
+          </div>
+          <form class="crash-bet-form" id="crash-form" novalidate>
+            <div class="own-quick-wrap">
+              <span class="filter-label">Monto de apuesta</span>
+              <div class="own-quick" role="group" aria-label="Apuestas rápidas">${quickBets}</div>
+            </div>
+            <div class="own-bet-row">
+              <label class="own-bet-label">
+                <span class="field-label">Apuesta (USD)</span>
+                <span class="own-bet-input">
+                  <span class="own-bet-cur" aria-hidden="true">$</span>
+                  <input id="crash-bet" name="bet" inputmode="decimal" autocomplete="off" value="1.00" aria-label="Monto de apuesta en USD" />
+                </span>
+              </label>
+              <button class="btn btn-primary btn-spin crash-action" id="crash-action" type="submit">
+                <span class="crash-action-main" id="crash-action-main">APOSTAR</span>
+                <span class="crash-action-sub" id="crash-action-sub">${money(100)}</span>
+              </button>
+            </div>
+          </form>
+          <div class="alert alert-error own-error crash-error" id="crash-error" role="alert" hidden></div>
+          <div class="own-result crash-result-inline" id="crash-result" role="status" aria-live="polite">Conectando con la sala…</div>
+        </div>
+
+        <div class="crash-panel crash-panel-side">
+          <div class="crash-panel-head">
+            <h2>Sala en vivo</h2>
+            <span class="muted small" id="crash-live-count">0 apuestas</span>
+          </div>
+          <div class="crash-tabs" role="tablist" aria-label="Tablas de la sala">
+            <button type="button" class="crash-tab is-active" id="crash-tab-live" role="tab" aria-selected="true" aria-controls="crash-pane-live">Jugadores</button>
+            <button type="button" class="crash-tab" id="crash-tab-mine" role="tab" aria-selected="false" aria-controls="crash-pane-mine" tabindex="-1">Mis rondas</button>
+          </div>
+          <div class="crash-table-scroll" id="crash-pane-live" role="tabpanel" aria-labelledby="crash-tab-live">
+            <table class="crash-table">
+              <thead>
+                <tr><th scope="col">Jugador</th><th scope="col">Apuesta</th><th scope="col">Mult.</th><th scope="col" class="ta-r">Premio</th></tr>
+              </thead>
+              <tbody id="crash-live">
+                <tr><td colspan="4" class="crash-table-empty muted small">Esperando apuestas de la ronda…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="crash-table-scroll" id="crash-pane-mine" role="tabpanel" aria-labelledby="crash-tab-mine" hidden>
+            <table class="crash-table">
+              <thead>
+                <tr><th scope="col">Ronda</th><th scope="col">Apuesta</th><th scope="col">Mult.</th><th scope="col" class="ta-r">Premio</th></tr>
+              </thead>
+              <tbody id="crash-history">
+                <tr><td colspan="4" class="crash-table-empty muted small">Todavía no jugaste ninguna ronda.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <p class="crash-mobile-aviso">Juego propio · usa tu saldo real de la demo · RTP ${rtpShort} · Apuesta ${money(CRASH_MIN_BET)} a ${money(CRASH_MAX_BET)}</p>
+      <div class="crash-pills-wrap">
+        <div class="crash-pills-head">
+          <span class="filter-label">Últimos multiplicadores</span>
+          <span class="muted small" id="crash-history-count">0 de 15</span>
+        </div>
+        <ul class="crash-pills" id="crash-pills" aria-label="Puntos de crash de las últimas rondas">
+          <li class="muted small crash-pills-empty">Todavía no hay rondas terminadas.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+  </div>
+
+  <details class="card crash-after">
+    <summary>Cómo funciona la ronda compartida <span class="muted small">· RTP ≈ ${rtpPct}</span></summary>
+    <div class="crash-after-body">
+      <ul class="crash-rules">
+        <li><strong>Ronda global para todos</strong> (un solo proceso): <strong>WAITING</strong> ${(CRASH_MULTI_WAIT_MS / 1000).toLocaleString('es-AR', { maximumFractionDigits: 2 })} s para apostar → <strong>RUNNING</strong> con <code>mult(t) = e^(${CRASH_MULTI_K}·t)</code> → <strong>CRASHED</strong> ${(CRASH_MULTI_CRASHED_MS / 1000).toLocaleString('es-AR', { maximumFractionDigits: 2 })} s → siguiente ronda.</li>
+        <li>Una apuesta por jugador por ronda, entre ${money(CRASH_MIN_BET)} y ${money(CRASH_MAX_BET)}. El débito y el premio van por el wallet API firmado (HMAC) y quedan en el ledger.</li>
+        <li>Si cobrás antes del crash ganás <code>apuesta × multiplicador</code> (lo calcula el servidor con su reloj); si el crash llega primero, perdés la apuesta. El auto-cobro (1,01× a 1000×) se ejecuta en el servidor.</li>
+        <li><strong>Provably fair:</strong> cada ronda sortea una seed de 32 bytes; se publica <code>SHA-256(seed)</code> al crear la ronda y la seed se revela recién al crashear. El crash sale de <code>max(1,00; 0,99 / U)</code> con U derivado de la seed (house edge 1 %).</li>
+        <li>Los jugadores con etiqueta <em>demo</em> son bots de ambiente: apuestan montos ficticios y no tocan el ledger. Si el server se reinicia en medio de una ronda, las apuestas pendientes se devuelven con rollback.</li>
+      </ul>
+      <p class="fineprint center">
+        Apuesta mínima ${money(CRASH_MIN_BET)} · máxima ${money(CRASH_MAX_BET)} · punto de crash con RNG criptográfico y house edge 1 %.
+        El cliente solo anima la nave y la curva: el multiplicador del cobro lo calcula el servidor con su propio reloj.
+      </p>
+    </div>
+  </details>
+
+<script>
+(function () {
+  var CFG = ${cfgJson};
+  var MIN_BET = CFG.minBet;
+  var MAX_BET = CFG.maxBet;
+  var K = CFG.k;
+  var WAIT_MS = CFG.waitMs;
+  var CRASHED_MS = CFG.crashedMs;
+  var CASH_FX_MS = 2400;
+  var REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  var arenaEl = document.getElementById('crash-arena');
+  var screenEl = document.getElementById('crash-screen');
+  var canvas = document.getElementById('crash-canvas');
+  var ctx = canvas.getContext('2d');
+  var deckEl = document.getElementById('crash-deck');
+  var zenithEl = document.getElementById('crash-zenith');
+  var headlineEl = document.getElementById('crash-headline');
+  var statusEl = document.getElementById('crash-status');
+  var multEl = document.getElementById('crash-mult');
+  var subEl = document.getElementById('crash-sub');
+  var resultEl = document.getElementById('crash-result');
+  var errorEl = document.getElementById('crash-error');
+  var form = document.getElementById('crash-form');
+  var input = document.getElementById('crash-bet');
+  var btn = document.getElementById('crash-action');
+  var btnMain = document.getElementById('crash-action-main');
+  var btnSub = document.getElementById('crash-action-sub');
+  var autoEl = document.getElementById('crash-auto');
+  var auto2El = document.getElementById('crash-auto2');
+  var autoRow1 = document.getElementById('crash-auto-row1');
+  var autoRow2 = document.getElementById('crash-auto-row2');
+  var autoTargetEl = document.getElementById('crash-auto-target');
+  var autoTarget2El = document.getElementById('crash-auto-target2');
+  var autoHintEl = document.getElementById('crash-auto-hint');
+  var pillsEl = document.getElementById('crash-pills');
+  var liveEl = document.getElementById('crash-live');
+  var liveCountEl = document.getElementById('crash-live-count');
+  var historyEl = document.getElementById('crash-history');
+  var historyCount = document.getElementById('crash-history-count');
+  var potentialEl = document.getElementById('crash-potential');
+  var lastWinEl = document.getElementById('crash-last-win');
+  var shipEl = document.getElementById('crash-ship');
+  var shipImgEl = document.getElementById('crash-ship-img');
+  var shipImgOk = false;
+  // Pivote (centro del cuerpo del cohete) en coordenadas relativas del PNG 717x736,
+  // y ángulo nativo del cohete (~-46°, apuntando arriba-derecha con la llama abajo-izquierda).
+  var SHIP_PIVOT_U = 0.6151;
+  var SHIP_PIVOT_V = 0.3913;
+  var SHIP_IMG_TILT = 46;
+  // Base de lanzamiento (crash-base-clean.png 878x717): pivote = centro de la plataforma.
+  var BASE_ASPECT = 878 / 717;
+  var BASE_PIVOT_V = 0.538;
+  var lastPadW = 0;
+  var boomEl = document.getElementById('crash-boom');
+  var flashEl = document.getElementById('crash-flash');
+  var padEl = document.getElementById('crash-pad');
+  var boomImgEl = document.getElementById('crash-boom-img');
+  var countEl = document.getElementById('crash-count');
+  var flagEl = document.getElementById('crash-auto-flag');
+  var flagLabelEl = document.getElementById('crash-auto-flag-label');
+  var offlineEl = document.getElementById('crash-offline');
+  var soundBtn = document.getElementById('crash-sound');
+  var helpBtn = document.getElementById('crash-help-btn');
+  var helpPop = document.getElementById('crash-help');
+  var fsBtn = document.getElementById('crash-fullscreen');
+  var fairToolBtn = document.getElementById('crash-fair-tool');
+  var fairBtnEl = document.getElementById('crash-fair-btn');
+  var fairBarEl = document.getElementById('crash-fairbar');
+  var fairTextEl = document.getElementById('crash-fair-text');
+  var fairPop = document.getElementById('crash-fair-pop');
+  var fairHashEl = document.getElementById('crash-fair-hash');
+  var fairSeedEl = document.getElementById('crash-fair-seed');
+  var fairCpEl = document.getElementById('crash-fair-cp');
+  var fairVerifyBtn = document.getElementById('crash-fair-verify-btn');
+  var fairResultEl = document.getElementById('crash-fair-result');
+  var tabLive = document.getElementById('crash-tab-live');
+  var tabMine = document.getElementById('crash-tab-mine');
+  var paneLive = document.getElementById('crash-pane-live');
+  var paneMine = document.getElementById('crash-pane-mine');
+  var balanceEls = [
+    document.getElementById('crash-saldo'),
+    document.getElementById('game-balance'),
+    document.querySelector('.topbar .balance-pill strong')
+  ].filter(Boolean);
+  var quickBtns = Array.prototype.slice.call(document.querySelectorAll('.quick-bet'));
+  var nebulaEl = document.querySelector('.crash-nebula');
+  var starLayers = [
+    { el: document.querySelector('.crash-stars-a'), tile: 180, factor: 1 },
+    { el: document.querySelector('.crash-stars-b'), tile: 260, factor: 0.62 },
+    { el: document.querySelector('.crash-stars-c'), tile: 420, factor: 0.4 }
+  ];
+
+  var state = 'connecting'; // waiting | running | crashed
+  var connected = false;
+  var round = null;
+  var phaseEndsAt = 0;
+  var clockOffset = 0;
+  var seedInfo = null;
+  var myBet = null;
+  var liveBets = [];
+  var pillsHistory = [];
+  var myHistory = [];
+  var autoState = { invalid: false, targets: [], min: null };
+  var cashFx = null;
+  var liveElapsedMs = 0;
+  var liveMult = 1;
+  var tickElapsed = 0;
+  var lastTickPerf = 0;
+  var betPending = false;
+  var cashoutPending = false;
+  var particles = [];
+  var rafId = null;
+  var lastFrame = 0;
+  var emitAcc = 0;
+  var travel = 0;
+  var dashPhase = 0;
+  var runStartPerf = 0;
+  var boostTimer = null;
+  var liftoffTimer = null;
+  var landingTimer = null;
+  var lastFinal = false;
+  var lastCountText = '';
+  var lastWakeAngle = 0;
+  var TAKE_MS = 750;
+  var shipW = 84, shipH = 45;
+  var lastMultText = '';
+  var lastPotText = '';
+  var lastWinSet = false;
+  var lastHead = null;
+  var layoutInsets = { top: 190, bottom: 150 };
+  var soundOn = true;
+  var audioCtx = null;
+  var sse = null;
+
+  var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
+  function money(cents) { return moneyFmt.format(cents / 100); }
+
+  function parseBetToCents(raw) {
+    var s = String(raw == null ? '' : raw).trim().replace(',', '.');
+    var m = /^(\\d{1,6})(?:\\.(\\d{1,2}))?$/.exec(s);
+    if (!m) return null;
+    var frac = (m[2] || '').padEnd(2, '0');
+    return Number(m[1]) * 100 + Number(frac);
+  }
+
+  function parseTargetInput(el) {
+    var s = String(el.value == null ? '' : el.value).trim();
+    var m = /^(\\d{1,4})(?:[.,](\\d{1,2}))?$/.exec(s);
+    if (!m) return null;
+    var frac = (m[2] || '').padEnd(2, '0');
+    var t = Number(m[1]) + Number(frac) / 100;
+    if (!isFinite(t) || t < 1.01 || t > 1000) return null;
+    return t;
+  }
+
+  function setStat(el, text, cls) {
+    if (!el) return;
+    el.textContent = text;
+    el.classList.remove('is-pos', 'is-neg', 'is-live');
+    if (cls) el.classList.add(cls);
+  }
+
+  function setBalance(cents) {
+    for (var i = 0; i < balanceEls.length; i++) {
+      balanceEls[i].textContent = money(cents);
+      if (balanceEls[i].dataset.balanceCents !== undefined) {
+        balanceEls[i].dataset.balanceCents = String(cents);
+      }
+    }
+  }
+
+  function showError(message) {
+    if (!message) {
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+      return;
+    }
+    errorEl.innerHTML = '';
+    var ico = document.createElement('span');
+    ico.className = 'alert-ico';
+    ico.setAttribute('aria-hidden', 'true');
+    ico.innerHTML = '${icon('alert').replaceAll("'", "\\'")}';
+    var txt = document.createElement('span');
+    txt.textContent = message;
+    errorEl.appendChild(ico);
+    errorEl.appendChild(txt);
+    errorEl.hidden = false;
+  }
+
+  function setQuickDisabled(disabled) {
+    for (var i = 0; i < quickBtns.length; i++) quickBtns[i].disabled = disabled;
+  }
+
+  function syncClock(serverNow) {
+    if (typeof serverNow === 'number' && isFinite(serverNow)) {
+      clockOffset = serverNow - Date.now();
+    }
+  }
+  function nowServer() { return Date.now() + clockOffset; }
+  function compactUI() { return window.innerWidth <= 760; }
+  function waitingStatusText() {
+    var n = round && round.roundNumber != null ? round.roundNumber : '';
+    return compactUI() ? ('Ronda #' + n) : ('Esperando apuestas · Ronda #' + n);
+  }
+  function runningStatusText() {
+    var n = round && round.roundNumber != null ? round.roundNumber : '';
+    return compactUI() ? ('En vuelo · #' + n) : ('En vuelo · Ronda #' + n);
+  }
+
+  /* ---------- Sonido sintetizado (WebAudio, sin archivos externos) ---------- */
+
+  function ensureAudio() {
+    if (!soundOn) return null;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      return audioCtx;
+    } catch (e) { return null; }
+  }
+  function blip(freq, dur, type, vol, delay) {
+    var ac = ensureAudio();
+    if (!ac) return;
+    try {
+      var t0 = ac.currentTime + (delay || 0);
+      var o = ac.createOscillator();
+      var g = ac.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(vol || 0.05, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g);
+      g.connect(ac.destination);
+      o.start(t0);
+      o.stop(t0 + dur + 0.04);
+    } catch (e) { /* audio opcional */ }
+  }
+  function soundBet() { blip(220, 0.09, 'triangle', 0.05, 0); blip(330, 0.12, 'triangle', 0.045, 0.07); }
+  function soundCash() { blip(523, 0.1, 'sine', 0.055, 0); blip(659, 0.1, 'sine', 0.055, 0.08); blip(784, 0.18, 'sine', 0.055, 0.16); }
+  function soundCrash() {
+    var ac = ensureAudio();
+    if (!ac) return;
+    try {
+      var dur = 0.48;
+      var buf = ac.createBuffer(1, Math.floor(ac.sampleRate * dur), ac.sampleRate);
+      var d = buf.getChannelData(0);
+      for (var i = 0; i < d.length; i++) {
+        var p = i / d.length;
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - p, 2);
+      }
+      var src = ac.createBufferSource();
+      src.buffer = buf;
+      var f = ac.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.setValueAtTime(950, ac.currentTime);
+      f.frequency.exponentialRampToValueAtTime(110, ac.currentTime + dur);
+      var g = ac.createGain();
+      g.gain.value = 0.1;
+      src.connect(f);
+      f.connect(g);
+      g.connect(ac.destination);
+      src.start();
+    } catch (e) { /* audio opcional */ }
+  }
+
+  /* ---------- Colores del multiplicador (gris → dorado → naranja → rojo) ---------- */
+
+  function hexToRgb(h) {
+    return [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  }
+  var COLOR_STOPS = [[1, '#cbd5e1'], [1.5, '#ffd166'], [2.6, '#fb923c'], [5, '#f87171'], [9, '#ef4444']].map(function (s) {
+    return [s[0], hexToRgb(s[1])];
+  });
+  var GREEN_RGB = [74, 222, 128];
+  var RED_RGB = [239, 68, 68];
+  var SLATE_RGB = [148, 163, 184];
+
+  function multRgb(m) {
+    if (!(m > 1)) m = 1;
+    var last = COLOR_STOPS[COLOR_STOPS.length - 1];
+    if (m >= last[0]) return last[1];
+    for (var i = 1; i < COLOR_STOPS.length; i++) {
+      if (m <= COLOR_STOPS[i][0]) {
+        var a = COLOR_STOPS[i - 1], b = COLOR_STOPS[i];
+        var t = (m - a[0]) / (b[0] - a[0]);
+        return [
+          Math.round(a[1][0] + (b[1][0] - a[1][0]) * t),
+          Math.round(a[1][1] + (b[1][1] - a[1][1]) * t),
+          Math.round(a[1][2] + (b[1][2] - a[1][2]) * t)
+        ];
+      }
+    }
+    return last[1];
+  }
+  function rgbCss(c, a) {
+    if (a === undefined) return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+    return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')';
+  }
+  function applyMultColor(m) {
+    var rgb = multRgb(m);
+    multEl.style.color = rgbCss(rgb);
+    multEl.style.setProperty('--mc-glow', rgbCss(rgb, 0.6));
+  }
+
+  /* ---------- Auto-cobro: dos objetivos, gana el menor activado ---------- */
+
+  function computeAutoState() {
+    var targets = [];
+    var invalid = false;
+    if (autoEl.checked) {
+      var t1 = parseTargetInput(autoTargetEl);
+      if (t1 === null) invalid = true; else targets.push(t1);
+    }
+    if (auto2El.checked) {
+      var t2 = parseTargetInput(autoTarget2El);
+      if (t2 === null) invalid = true; else targets.push(t2);
+    }
+    var min = targets.length ? Math.min.apply(null, targets) : null;
+    autoState = { invalid: invalid, targets: targets, min: min };
+    autoRow1.classList.toggle('is-on', !!autoEl.checked && parseTargetInput(autoTargetEl) !== null);
+    autoRow2.classList.toggle('is-on', !!auto2El.checked && parseTargetInput(autoTarget2El) !== null);
+    autoTargetEl.classList.toggle('is-invalid', !!autoEl.checked && parseTargetInput(autoTargetEl) === null);
+    autoTarget2El.classList.toggle('is-invalid', !!auto2El.checked && parseTargetInput(autoTarget2El) === null);
+    autoTargetEl.setAttribute('aria-invalid', autoEl.checked && parseTargetInput(autoTargetEl) === null ? 'true' : 'false');
+    autoTarget2El.setAttribute('aria-invalid', auto2El.checked && parseTargetInput(autoTarget2El) === null ? 'true' : 'false');
+    if (invalid) {
+      autoHintEl.textContent = 'Objetivo inválido: tiene que estar entre 1,01× y 1000× (por ejemplo 1,50×).';
+    } else if (min === null) {
+      autoHintEl.textContent = 'Se cobra solo al llegar al objetivo. Si el crash llega antes, perdés la apuesta.';
+    } else if (targets.length === 1) {
+      autoHintEl.textContent = 'El servidor cobra automáticamente al llegar a ' + min.toFixed(2) + '×. Si el crash llega antes, perdés la apuesta.';
+    } else {
+      autoHintEl.textContent = 'Con los dos activados se cobra en el primero que se alcance: ' + min.toFixed(2) + '×.';
+    }
+    flagLabelEl.textContent = min === null ? 'AUTO —' : 'AUTO ' + min.toFixed(2) + '×';
+  }
+
+  function autoLocked() {
+    return state !== 'waiting' || !!myBet || betPending;
+  }
+
+  function syncAutoLock() {
+    var locked = autoLocked();
+    autoEl.disabled = locked;
+    auto2El.disabled = locked;
+    autoTargetEl.disabled = locked;
+    autoTarget2El.disabled = locked;
+    autoRow1.classList.toggle('is-locked', locked);
+    autoRow2.classList.toggle('is-locked', locked);
+  }
+
+  function activeAutoX100() {
+    if (myBet && myBet.status === 'placed' && (state === 'waiting' || state === 'running') && myBet.autoCashoutX100 != null) {
+      return Number(myBet.autoCashoutX100);
+    }
+    if (state === 'waiting' && !myBet && autoState.min !== null) return Math.round(autoState.min * 100);
+    return null;
+  }
+
+  /* ---------- Botón principal y estados ---------- */
+
+  function updateActionButton() {
+    var canBet = state === 'waiting' && !myBet && !betPending && connected;
+    var canCash = state === 'running' && !!myBet && myBet.status === 'placed' && !cashoutPending;
+    btn.classList.toggle('is-cashout', state === 'running' && !!myBet && myBet.status === 'placed');
+    if (state === 'waiting') {
+      if (myBet) {
+        btnMain.textContent = 'APOSTADO';
+        btnSub.textContent = money(myBet.betCents);
+        btn.disabled = true;
+      } else if (!connected) {
+        btnMain.textContent = 'CONECTANDO…';
+        btnSub.textContent = 'Esperá un instante';
+        btn.disabled = true;
+      } else {
+        btnMain.textContent = betPending ? 'APOSTANDO…' : 'APOSTAR';
+        var c = parseBetToCents(input.value);
+        btnSub.textContent = c === null ? 'Monto inválido' : money(c);
+        btn.disabled = !!betPending;
+      }
+      input.disabled = !canBet;
+      setQuickDisabled(!canBet);
+    } else if (state === 'running') {
+      if (myBet && myBet.status === 'placed') {
+        btnMain.textContent = cashoutPending ? 'COBRANDO…' : 'COBRAR';
+        if (!cashoutPending && !cashFx) {
+          var pot = money(Math.round(myBet.betCents * liveMult));
+          btnSub.textContent = pot;
+          lastPotText = pot;
+        }
+        btn.disabled = !!cashoutPending;
+      } else if (myBet && myBet.status === 'cashed_out') {
+        btnMain.textContent = 'COBRADO';
+        btnSub.textContent = '+' + money(myBet.payoutCents || 0);
+        btn.disabled = true;
+      } else if (myBet && myBet.status === 'lost') {
+        btnMain.textContent = 'PERDISTE';
+        btnSub.textContent = '−' + money(myBet.betCents);
+        btn.disabled = true;
+      } else {
+        btnMain.textContent = 'MIRANDO';
+        btnSub.textContent = 'Sin apuesta';
+        btn.disabled = true;
+      }
+      input.disabled = true;
+      setQuickDisabled(true);
+    } else if (state === 'crashed') {
+      if (myBet && myBet.status === 'cashed_out') {
+        btnMain.textContent = 'COBRADO';
+        btnSub.textContent = '+' + money(myBet.payoutCents || 0);
+      } else if (myBet) {
+        btnMain.textContent = 'EXPLOTÓ';
+        btnSub.textContent = '−' + money(myBet.betCents);
+      } else {
+        btnMain.textContent = 'CRASHED';
+        btnSub.textContent = 'Sin apuesta';
+      }
+      btn.disabled = true;
+      input.disabled = true;
+      setQuickDisabled(true);
+    } else {
+      btnMain.textContent = 'CONECTANDO…';
+      btnSub.textContent = 'Cargando sala';
+      btn.disabled = true;
+      input.disabled = true;
+      setQuickDisabled(true);
+    }
+    syncAutoLock();
+    void canCash;
+  }
+
+  /* ---------- Escenario: geometría, curva, nave, partículas ---------- */
+
+  function measureLayout() {
+    var sr = screenEl.getBoundingClientRect();
+    if (!(sr.height > 0)) return;
+    var zr = zenithEl.getBoundingClientRect();
+    var dr = deckEl.getBoundingClientRect();
+    var top = zr.height > 0 ? zr.bottom - sr.top + 34 : 112;
+    top = Math.max(92, Math.min(top, sr.height * 0.4));
+    var bottom = sr.bottom - dr.top;
+    if (!(bottom > 0)) bottom = 0;
+    bottom = Math.max(0, Math.min(bottom, sr.height * 0.45));
+    layoutInsets.top = Math.round(top);
+    layoutInsets.bottom = Math.round(bottom);
+  }
+
+  // Geometría compacta: la nave (con la base debajo en WAITING) se centra en el alto
+  // disponible entre el cénit (multiplicador) y el borde inferior del escenario.
+  // El HUD va fuera del escenario, así que nada tapa la base ni el contador.
+  function getGeom(w, h) {
+    var bottomLimit = h - 6;
+    var topLimit = layoutInsets.top;
+    var shipBase = shipH * 0.5;
+    var minHy = topLimit + shipH * 0.5;
+    var deckYMax = minHy + shipBase;
+    var baseBelowMax = Math.max(16, bottomLimit - deckYMax);
+    var baseW = Math.min(w * 0.64, shipW * 1.85, (baseBelowMax / (1 - BASE_PIVOT_V)) * BASE_ASPECT);
+    baseW = Math.max(Math.min(w * 0.46, shipW * 1.2), baseW);
+    var baseH = baseW / BASE_ASPECT;
+    var baseBelow = baseH * (1 - BASE_PIVOT_V);
+    var assembly = shipH * 0.42 + shipBase + baseBelow;
+    var region = bottomLimit - topLimit;
+    var anchorY = topLimit + Math.max(0, (region - assembly) / 2) + shipH * 0.42;
+    anchorY = Math.max(topLimit + shipH * 0.42, Math.min(anchorY, bottomLimit - shipBase - baseBelow));
+    var deckY = anchorY + shipBase;
+    return { w: w, h: h, padL: 16, bottomLimit: bottomLimit, topLimit: topLimit, baseW: baseW, baseH: baseH, deckY: deckY, anchorY: anchorY };
+  }
+
+  function resizeCanvas() {
+    measureLayout();
+    var rect = canvas.getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = Math.max(1, Math.round(rect.width * dpr));
+    var h = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    shipW = shipEl.offsetWidth || 84;
+    shipH = shipEl.offsetHeight || 45;
+    if (boomImgEl) boomImgEl.style.width = Math.round(shipW * 2.5) + 'px';
+    lastHead = drawScene(0);
+  }
+
+  function emitTrail(x, y, angle, count, mode) {
+    if (REDUCED) return;
+    var palettes = {
+      cash: ['134,239,172', '74,222,128', '255,241,180', '255,255,255'],
+      boom: ['255,241,180', '253,186,116', '248,113,113', '255,255,255']
+    };
+    var cur = state === 'running' ? (cashFx ? GREEN_RGB : multRgb(liveMult)) : (state === 'crashed' ? RED_RGB : [253, 230, 138]);
+    for (var i = 0; i < count; i++) {
+      var spark = mode === 'cash' || mode === 'boom';
+      var dir = angle + Math.PI + (Math.random() - 0.5) * (spark ? Math.PI * 2 : 1.0);
+      var speed = spark ? (mode === 'boom' ? 90 + Math.random() * 340 : 60 + Math.random() * 200) : 22 + Math.random() * 62;
+      var col;
+      if (mode === 'cash') col = palettes.cash[(Math.random() * palettes.cash.length) | 0];
+      else if (mode === 'boom') col = palettes.boom[(Math.random() * palettes.boom.length) | 0];
+      else col = cur[0] + ',' + cur[1] + ',' + cur[2];
+      particles.push({
+        x: x + (Math.random() - 0.5) * 8,
+        y: y + (Math.random() - 0.5) * 8,
+        vx: Math.cos(dir) * speed,
+        vy: Math.sin(dir) * speed,
+        life: 0,
+        max: spark ? 0.55 + Math.random() * 0.55 : 0.4 + Math.random() * 0.4,
+        size: spark ? 1.4 + Math.random() * 2.2 : 0.9 + Math.random() * 1.8,
+        col: col,
+        gravity: mode === 'boom' ? 80 : 0,
+        drag: spark ? 1.6 : 2.6
+      });
+    }
+    if (particles.length > 280) particles.splice(0, particles.length - 280);
+  }
+
+  function stepParticles(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      p.life += dt;
+      if (p.life >= p.max) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      var drag = Math.exp(-p.drag * dt);
+      p.vx *= drag;
+      p.vy *= drag;
+      p.vy += p.gravity * dt;
+    }
+  }
+
+  function takeoffEase(nowP) {
+    if (state !== 'running' || !round) return 0;
+    var p = Math.max(0, Math.min(1, (nowP - runStartPerf) / TAKE_MS));
+    return p * p * (3 - 2 * p);
+  }
+
+  function wakeBezier(t, T, C1, C2, H) {
+    var mt = 1 - t;
+    var a = mt * mt * mt, b = 3 * mt * mt * t, c = 3 * mt * t * t, d = t * t * t;
+    return [a * T.x + b * C1.x + c * C2.x + d * H.x, a * T.y + b * C1.y + c * C2.y + d * H.y];
+  }
+
+  function emitPadSparks(x, y, count, hot) {
+    if (REDUCED) return;
+    var palette = hot ? ['255,241,180', '253,186,116', '251,146,60', '255,255,255'] : ['253,224,71', '251,146,60', '255,237,213'];
+    for (var i = 0; i < count; i++) {
+      var dir = Math.PI * 0.5 + (Math.random() - 0.5) * 1.9;
+      var speed = (hot ? 60 : 34) + Math.random() * (hot ? 150 : 80);
+      particles.push({
+        x: x + (Math.random() - 0.5) * shipW * 0.42,
+        y: y + (Math.random() - 0.5) * 10,
+        vx: Math.cos(dir) * speed * 0.8,
+        vy: Math.abs(Math.sin(dir)) * speed * 0.9 - 26,
+        life: 0,
+        max: 0.35 + Math.random() * 0.45,
+        size: 1 + Math.random() * 1.9,
+        col: palette[(Math.random() * palette.length) | 0],
+        gravity: 140,
+        drag: 1.4
+      });
+    }
+    if (particles.length > 280) particles.splice(0, particles.length - 280);
+  }
+
+  function drawScene(dt) {
+    var w = canvas.clientWidth;
+    var h = canvas.clientHeight;
+    if (!w || !h) return null;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    var g = getGeom(w, h);
+    var nowP = performance.now();
+    var ease = takeoffEase(nowP);
+    var waiting = state === 'waiting' || state === 'connecting' || !round;
+
+    // Nave: anclada en el centro (46% de altura). En WAITING descansa sobre la base con un
+    // rumble leve que crece en los últimos segundos; al despegar sale hacia arriba y luego
+    // queda centrada mientras el avance lo dan las estrellas y la estela.
+    var driftX = (REDUCED || waiting) ? 0 : (Math.sin(nowP / 1250) * 0.026 + Math.sin(nowP / 2100) * 0.011) * w;
+    var bobY = (REDUCED || waiting) ? 0 : (Math.sin(nowP / 430) * 3.2 + Math.sin(nowP / 900) * 1.3) * ease;
+    var rumbleX = 0, rumbleY = 0, closeness = 0;
+    if (waiting && !REDUCED) {
+      var remainR = Math.max(0, phaseEndsAt - nowServer());
+      closeness = remainR <= 3000 ? Math.max(0, 1 - remainR / 3000) : 0;
+      var amp = 0.45 + 2.7 * closeness;
+      rumbleX = (Math.sin(nowP / 17) * 0.6 + Math.sin(nowP / 11.3) * 0.4) * amp;
+      rumbleY = Math.cos(nowP / 13.7) * 0.55 * amp;
+    }
+    var lift = 0;
+    if (state === 'running') {
+      var liftAmp = Math.min(44, h * 0.14);
+      lift = -liftAmp * Math.sin(Math.PI * ease) * (0.35 + 0.65 * ease);
+    }
+    var hx = w * 0.5 + driftX + rumbleX;
+    var hy = g.anchorY + bobY + lift + rumbleY;
+
+    var tiltDeg, scale;
+    if (state === 'running') {
+      tiltDeg = -26 + 8 * (1 - ease) + (REDUCED ? 0 : Math.sin(nowP / 700) * 3 * (0.3 + 0.7 * ease));
+      scale = 0.92 + 0.08 * ease + 0.075 * Math.sin(Math.PI * ease);
+    } else if (state === 'crashed') {
+      tiltDeg = -26;
+      scale = 1;
+    } else {
+      tiltDeg = -18 + (REDUCED ? 0 : Math.sin(nowP / 800) * 1.8) - closeness * 2.5;
+      scale = 0.92 + (REDUCED ? 0 : Math.sin(nowP / 140) * 0.015 * closeness);
+    }
+    var tiltRad = (tiltDeg * Math.PI) / 180;
+    var attachBack = shipW * 0.34 * scale;
+    var ax = hx - Math.cos(tiltRad) * attachBack;
+    var ay = hy - Math.sin(tiltRad) * attachBack;
+
+    // Base de lanzamiento debajo de la nave durante WAITING (se desvanece por CSS al pasar a RUNNING).
+    if (padEl) {
+      var pw = Math.round(g.baseW);
+      if (pw !== lastPadW) {
+        lastPadW = pw;
+        padEl.style.width = pw + 'px';
+      }
+      padEl.style.transform = 'translate(' + (w * 0.5 - g.baseW / 2).toFixed(1) + 'px,' + (g.deckY - g.baseH * BASE_PIVOT_V).toFixed(1) + 'px)';
+    }
+
+    if (!waiting) {
+      // Estela curva: sale de abajo-izquierda y llega por detrás de la nave.
+      var len;
+      if (state === 'running') len = (0.3 + 0.7 * (1 - Math.exp(-Math.max(0, liveElapsedMs) / 1900))) * (0.8 + 0.2 * ease);
+      else len = 1;
+      var dxL = Math.max(26, ax - (g.padL + 2)) * len;
+      var dyL = Math.max(18, g.bottomLimit - ay) * len;
+      var T = { x: ax - dxL, y: ay + dyL };
+      var C1 = { x: ax - dxL * 0.46, y: ay + dyL * 0.97 };
+      var C2 = { x: ax - dxL * 0.15, y: ay + dyL * 0.58 };
+      var H = { x: ax, y: ay };
+      var wakeAngle = Math.atan2(ay - T.y, ax - T.x);
+      lastWakeAngle = wakeAngle;
+
+      var rgb;
+      if (state === 'running') rgb = cashFx ? GREEN_RGB : multRgb(liveMult);
+      else rgb = RED_RGB;
+
+      var pts = [];
+      var N = 44;
+      for (var k = 0; k <= N; k++) pts.push(wakeBezier(k / N, T, C1, C2, H));
+
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      var grad = ctx.createLinearGradient(T.x, T.y, H.x, H.y);
+      grad.addColorStop(0, rgbCss(rgb, 0));
+      grad.addColorStop(0.3, rgbCss(rgb, 0.4));
+      grad.addColorStop(1, rgbCss(rgb, 0.96));
+      ctx.shadowColor = rgbCss(rgb, 0.9);
+      ctx.shadowBlur = state === 'crashed' ? 28 : 16 + 8 * Math.min(1, Math.max(0, liveMult - 1) / 2);
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = state === 'crashed' ? 5.2 : 4.6;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (var p = 1; p < pts.length; p++) ctx.lineTo(pts[p][0], pts[p][1]);
+      ctx.stroke();
+      ctx.restore();
+
+      // Puntitos de flujo: viajan de la nave hacia la cola (sensación de avance).
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.setLineDash([2.5, 15]);
+      ctx.lineDashOffset = state === 'running' ? dashPhase : 0;
+      ctx.strokeStyle = 'rgba(255,255,255,0.62)';
+      ctx.lineWidth = 5.2;
+      ctx.shadowColor = rgbCss(rgb, 0.9);
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (var q = 1; q < pts.length; q++) ctx.lineTo(pts[q][0], pts[q][1]);
+      ctx.stroke();
+      ctx.restore();
+
+      if (state === 'running' && dt > 0) {
+        emitAcc += dt;
+        while (emitAcc > 0.035) {
+          emitAcc -= 0.035;
+          emitTrail(ax, ay, wakeAngle, 1, 'trail');
+        }
+      }
+
+      if (state === 'running') {
+        ctx.save();
+        ctx.shadowColor = rgbCss(rgb, 0.95);
+        ctx.shadowBlur = 24;
+        ctx.fillStyle = '#fff7df';
+        ctx.beginPath();
+        ctx.arc(ax, ay, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (dt > 0 && round) {
+      // Chispas del propulsor sobre la base: más cantidad en los últimos 3 segundos.
+      emitAcc += dt;
+      var rate = 0.055 - 0.03 * closeness;
+      while (emitAcc > rate) {
+        emitAcc -= rate;
+        emitPadSparks(hx - shipW * 0.1, hy + shipH * 0.38, 1, closeness > 0.35);
+      }
+    }
+
+    for (var i = 0; i < particles.length; i++) {
+      var part = particles[i];
+      var a = Math.max(0, 1 - part.life / part.max);
+      ctx.fillStyle = 'rgba(' + part.col + ',' + (a * 0.9).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(part.x, part.y, part.size * (0.45 + 0.55 * a), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Nave: si el sprite chroma-key cargó se usa la imagen (cohete 3D con su propia llama,
+    // ya inclinado ~-46°); si no, queda el SVG propio con llama CSS como fallback.
+    var ox = shipImgOk ? shipW * SHIP_PIVOT_U : shipW * 0.5;
+    var oy = shipImgOk ? shipH * SHIP_PIVOT_V : shipH * 0.5;
+    var rotOut = tiltDeg + (shipImgOk ? SHIP_IMG_TILT : 0);
+    shipEl.style.transform = 'translate(' + (hx - ox).toFixed(1) + 'px,' + (hy - oy).toFixed(1) + 'px) rotate(' + rotOut.toFixed(1) + 'deg) scale(' + scale.toFixed(3) + ')';
+
+    return { x: hx, y: hy, angle: lastWakeAngle };
+  }
+
+  /* ---------- Provably fair (barra + popover + verificación WebCrypto) ---------- */
+
+  function updateFairbar() {
+    if (state === 'crashed' && seedInfo && seedInfo.seed) {
+      var s = String(seedInfo.seed);
+      fairTextEl.textContent = 'Seed revelada: ' + s.slice(0, 10) + '…' + s.slice(-6);
+      fairBtnEl.textContent = 'Verificar';
+    } else if (round && round.seedHash) {
+      var h = String(round.seedHash);
+      fairTextEl.textContent = 'Hash: ' + h.slice(0, 10) + '…' + h.slice(-6) + ' · seed oculta hasta el crash';
+      fairBtnEl.textContent = 'Provably fair';
+    } else {
+      fairTextEl.textContent = 'Conectando con la sala…';
+      fairBtnEl.textContent = 'Provably fair';
+    }
+  }
+
+  function updateFairPop() {
+    if (!fairPop || fairPop.hidden) return;
+    var hash = (seedInfo && seedInfo.seedHash) || (round && round.seedHash) || '';
+    var seed = seedInfo && seedInfo.seed ? String(seedInfo.seed) : '';
+    fairHashEl.textContent = hash || '—';
+    fairSeedEl.textContent = seed || 'Se revela cuando la ronda crashea (antes solo se publica su hash).';
+    fairCpEl.textContent = seedInfo && seedInfo.crashPoint ? Number(seedInfo.crashPoint).toFixed(2) + '×' : '—';
+    var hasSeed = !!seed && !!hash;
+    fairVerifyBtn.disabled = !hasSeed;
+    fairVerifyBtn.textContent = hasSeed ? 'Verificar ahora' : 'Esperando la seed…';
+    if (!hasSeed) {
+      fairResultEl.dataset.forRound = '';
+      fairResultEl.textContent = 'Mientras la ronda está viva solo se publica el hash SHA-256 del seed.';
+      fairResultEl.className = 'crash-fair-result';
+    } else if (fairResultEl.dataset.forRound !== seed) {
+      fairResultEl.textContent = 'Tocá "Verificar ahora" para comprobar el hash y el punto de crash.';
+      fairResultEl.className = 'crash-fair-result';
+    }
+  }
+
+  async function verifyFair() {
+    if (!seedInfo || !seedInfo.seed) return;
+    var seed = String(seedInfo.seed);
+    var hash = String(seedInfo.seedHash || (round && round.seedHash) || '');
+    fairResultEl.dataset.forRound = seed;
+    fairResultEl.textContent = 'Verificando…';
+    fairResultEl.className = 'crash-fair-result';
+    try {
+      var enc = new TextEncoder().encode(seed);
+      var digestBuf = await crypto.subtle.digest('SHA-256', enc);
+      var bytes = new Uint8Array(digestBuf);
+      var hex = '';
+      for (var i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+      var hashOk = hex === hash.toLowerCase();
+      var u = (bytes[0] * 0x10000000000 + bytes[1] * 0x100000000 + bytes[2] * 0x1000000 + bytes[3] * 0x10000 + bytes[4] * 0x100 + bytes[5] + 1) / 281474976710656;
+      var cp = Math.round(Math.max(1, 0.99 / u) * 100) / 100;
+      var cpOk = Math.abs(cp - Number(seedInfo.crashPoint)) < 1e-9;
+      if (hashOk && cpOk) {
+        fairResultEl.textContent = '✓ Verificado: SHA-256(seed) coincide con el hash publicado y el crash ' + cp.toFixed(2) + '× surge de la seed.';
+        fairResultEl.className = 'crash-fair-result is-ok';
+      } else {
+        fairResultEl.textContent = '✗ No coincide: hash ' + (hashOk ? 'OK' : 'distinto') + ' · crash calculado ' + cp.toFixed(2) + '× vs publicado ' + Number(seedInfo.crashPoint).toFixed(2) + '×.';
+        fairResultEl.className = 'crash-fair-result is-bad';
+      }
+    } catch (e) {
+      fairResultEl.textContent = 'No se pudo verificar en este navegador (WebCrypto no disponible). Hash publicado: ' + hash;
+      fairResultEl.className = 'crash-fair-result';
+    }
+  }
+
+  function toggleFairPop(open) {
+    var next = typeof open === 'boolean' ? open : fairPop.hidden;
+    fairPop.hidden = !next;
+    fairToolBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    fairBtnEl.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (next) {
+      if (!helpPop.hidden) closeHelp();
+      updateFairPop();
+      if (seedInfo && seedInfo.seed) verifyFair();
+    }
+  }
+
+  /* ---------- Fases y transiciones visuales ---------- */
+
+  function clearEndFx() {
+    if (boostTimer) { clearTimeout(boostTimer); boostTimer = null; }
+    if (liftoffTimer) { clearTimeout(liftoffTimer); liftoffTimer = null; }
+    if (landingTimer) { clearTimeout(landingTimer); landingTimer = null; }
+    shipEl.classList.remove('is-gone', 'is-cashed', 'is-idle', 'is-boost', 'is-landing');
+    boomEl.classList.remove('is-active');
+    flashEl.classList.remove('flash-crash', 'flash-cash');
+    screenEl.removeAttribute('data-mine');
+    screenEl.classList.remove('is-final', 'is-liftoff');
+    lastFinal = false;
+    lastCountText = '';
+    countEl.classList.remove('is-pop', 'is-go');
+    countEl.textContent = '';
+  }
+
+  function enterWaiting() {
+    state = 'waiting';
+    screenEl.dataset.state = 'idle';
+    seedInfo = null;
+    cashFx = null;
+    particles = [];
+    emitAcc = 0;
+    lastMultText = '';
+    lastPotText = '';
+    clearEndFx();
+    shipEl.classList.add('is-idle');
+    // La nave aterriza/aparece de nuevo sobre la base al arrancar la espera.
+    void shipEl.offsetWidth;
+    shipEl.classList.add('is-landing');
+    landingTimer = setTimeout(function () {
+      landingTimer = null;
+      shipEl.classList.remove('is-landing');
+    }, 950);
+    lastMultText = '';
+    statusEl.textContent = round ? waitingStatusText() : 'Esperando apuestas';
+    subEl.textContent = 'Para el despegue · apostá ahora';
+    multEl.classList.remove('is-crash', 'is-cash');
+    multEl.classList.add('is-countdown');
+    multEl.style.color = '#fde68a';
+    multEl.style.setProperty('--mc-glow', 'rgba(253, 230, 138, 0.45)');
+    statusEl.textContent = round ? waitingStatusText() : 'Esperando apuestas';
+    headlineEl.textContent = 'ESPERANDO EL SIGUIENTE VUELO';
+    subEl.textContent = 'Para el despegue · apostá ahora';
+    setStat(potentialEl, '—', '');
+    if (myBet) {
+      resultEl.classList.remove('is-win', 'is-lost');
+      resultEl.textContent = 'Tu apuesta de ' + money(myBet.betCents) + ' está puesta' + (myBet.autoCashoutX100 != null ? ' · auto-cobro ' + (Number(myBet.autoCashoutX100) / 100).toFixed(2) + '×' : '') + '. Esperando el despegue.';
+    } else if (!resultEl.textContent || resultEl.textContent === 'Conectando con la sala…' || resultEl.textContent === 'Ronda en vuelo…') {
+      resultEl.textContent = 'Elegí tu apuesta y tocá APOSTAR antes del despegue.';
+    }
+    updateActionButton();
+    renderLive();
+    updateFairbar();
+    updateFairPop();
+  }
+
+  function enterRunning(resetTick) {
+    state = 'running';
+    screenEl.dataset.state = 'running';
+    screenEl.classList.remove('is-final');
+    lastFinal = false;
+    lastCountText = '';
+    if (!resetTick) {
+      countEl.classList.remove('is-go', 'is-pop');
+      countEl.textContent = '';
+      screenEl.classList.remove('is-liftoff');
+    }
+    cashFx = null;
+    particles = [];
+    emitAcc = 0;
+    clearEndFx();
+    shipEl.classList.remove('is-idle');
+    lastMultText = '';
+    lastPotText = '';
+    seedInfo = null;
+    if (resetTick) {
+      // Arranque armónico: ease-in de ~750 ms (nave, llama y estrellas).
+      lastTickPerf = performance.now();
+      runStartPerf = performance.now();
+      shipEl.classList.add('is-boost');
+      if (boostTimer) clearTimeout(boostTimer);
+      boostTimer = setTimeout(function () {
+        boostTimer = null;
+        if (state === 'running') shipEl.classList.remove('is-boost');
+      }, TAKE_MS + 150);
+      // Cartel ¡DESPEGUE! + burst de llama sobre la base.
+      countEl.textContent = '¡DESPEGUE!';
+      countEl.classList.remove('is-pop');
+      countEl.classList.add('is-go');
+      screenEl.classList.add('is-liftoff');
+      if (liftoffTimer) clearTimeout(liftoffTimer);
+      liftoffTimer = setTimeout(function () {
+        liftoffTimer = null;
+        screenEl.classList.remove('is-liftoff');
+        if (state === 'running') { countEl.classList.remove('is-go'); countEl.textContent = ''; }
+      }, 950);
+      if (!REDUCED) {
+        if (lastHead) emitTrail(lastHead.x, lastHead.y + shipH * 0.3, 0, 26, 'boom');
+        blip(392, 0.14, 'sawtooth', 0.035, 0);
+        blip(587, 0.16, 'sawtooth', 0.04, 0.08);
+        blip(880, 0.24, 'triangle', 0.05, 0.17);
+      }
+    } else {
+      runStartPerf = performance.now() - 5000;
+      shipEl.classList.remove('is-boost');
+    }
+    headlineEl.textContent = 'EN VUELO';
+    statusEl.textContent = round ? runningStatusText() : 'En vuelo';
+    subEl.textContent = myBet && myBet.status === 'placed' ? 'Cobro actual: ' + money(myBet.betCents) : 'Modo espectador · la ronda sigue';
+    if (!myBet) {
+      resultEl.classList.remove('is-win', 'is-lost');
+      resultEl.textContent = 'Estás mirando la ronda · no apostaste en este vuelo.';
+    } else if (myBet.status === 'placed') {
+      resultEl.textContent = 'Ronda en vuelo…';
+      setStat(potentialEl, money(myBet.betCents), 'is-live');
+    }
+    updateActionButton();
+    renderLive();
+    updateFairbar();
+    updateFairPop();
+  }
+
+  function applyCrashed(d) {
+    if (state === 'crashed' && round && Number(round.roundId) === Number(d.roundId)) return;
+    if (!d || d.crashPoint == null) return;
+    state = 'crashed';
+    if (!round || Number(round.roundId) !== Number(d.roundId)) {
+      round = { roundId: Number(d.roundId), roundNumber: Number(d.roundNumber), seedHash: d.seedHash };
+    }
+    screenEl.dataset.state = 'lost';
+    cashFx = null;
+    seedInfo = { seed: d.seed, seedHash: d.seedHash || (round && round.seedHash), crashPoint: Number(d.crashPoint) };
+    if (Array.isArray(d.bets)) liveBets = d.bets;
+    if (Array.isArray(d.history)) { pillsHistory = d.history; renderPills(); }
+    if (myBet && myBet.status === 'placed') myBet.status = 'lost';
+    var cp = Number(d.crashPoint);
+    var cpTxt = cp.toFixed(2);
+    multEl.classList.remove('is-cash', 'is-countdown');
+    multEl.classList.add('is-crash');
+    multEl.textContent = 'CRASHED @ ' + cpTxt + '×';
+    multEl.style.color = '#ffe4e6';
+    multEl.style.setProperty('--mc-glow', 'rgba(239, 68, 68, 0.7)');
+    lastMultText = '';
+    statusEl.textContent = '¡Crash!';
+    headlineEl.textContent = 'CRASH';
+    subEl.textContent = 'El multiplicador explotó en ' + cpTxt + '×';
+    if (myBet && myBet.status === 'cashed_out') {
+      var m = myBet.cashoutMult != null ? Number(myBet.cashoutMult) : Number(myBet.cashoutMultX100) / 100;
+      resultEl.classList.remove('is-lost');
+      resultEl.classList.add('is-win');
+      resultEl.textContent = 'Cobraste a ' + m.toFixed(2) + '× · la ronda explotó en ' + cpTxt + '×.';
+    } else if (myBet) {
+      resultEl.classList.remove('is-win');
+      resultEl.classList.add('is-lost');
+      resultEl.textContent = 'CRASHED @ ' + cpTxt + '× · perdiste ' + money(myBet.betCents) + '.';
+      setStat(potentialEl, money(0), 'is-neg');
+      setStat(lastWinEl, '−' + money(myBet.betCents), 'is-neg');
+      lastWinSet = true;
+    } else {
+      resultEl.classList.remove('is-win', 'is-lost');
+      resultEl.textContent = 'CRASHED @ ' + cpTxt + '× · estabas mirando la ronda.';
+      setStat(potentialEl, '—', '');
+    }
+    clearEndFx();
+    shipEl.classList.remove('is-idle', 'is-cashed');
+    shipEl.classList.add('is-gone');
+    var hp = drawScene(0);
+    if (hp) {
+      boomEl.style.transform = 'translate(' + Math.round(hp.x) + 'px,' + Math.round(hp.y) + 'px)';
+      flashEl.style.setProperty('--fx', Math.round((hp.x / (canvas.clientWidth || 1)) * 100) + '%');
+      flashEl.style.setProperty('--fy', Math.round((hp.y / (canvas.clientHeight || 1)) * 100) + '%');
+      emitTrail(hp.x, hp.y, 0, 46, 'boom');
+    }
+    void flashEl.offsetWidth;
+    void boomEl.offsetWidth;
+    flashEl.classList.add('flash-crash');
+    boomEl.classList.add('is-active');
+    soundCrash();
+    updateActionButton();
+    renderLive();
+    updateFairbar();
+    updateFairPop();
+  }
+
+  function handleMyCashout(d) {
+    var bid = Number(d.betId);
+    if (cashFx && Number(cashFx.betId) === bid) return;
+    if (state !== 'running') return;
+    var mult = Number(d.multiplier);
+    var win = Number(d.winCents);
+    var betC = Number(d.betCents);
+    cashFx = { betId: bid, until: performance.now() + CASH_FX_MS, mult: mult, winCents: win, betCents: betC };
+    multEl.classList.remove('is-crash', 'is-countdown');
+    multEl.classList.add('is-cash');
+    multEl.textContent = 'COBRO A ' + mult.toFixed(2) + '× · +' + money(win);
+    multEl.style.color = '#bbf7d0';
+    multEl.style.setProperty('--mc-glow', 'rgba(74, 222, 128, 0.65)');
+    lastMultText = '';
+    statusEl.textContent = '¡Cobraste!';
+    headlineEl.textContent = '¡COBRADO!';
+    subEl.textContent = 'Ganaste ' + money(win) + ' · apuesta ' + money(betC);
+    resultEl.classList.remove('is-lost');
+    resultEl.classList.add('is-win');
+    resultEl.textContent = 'Cobraste a ' + mult.toFixed(2) + '× · ganaste ' + money(win) + '.';
+    setStat(potentialEl, money(win), 'is-pos');
+    setStat(lastWinEl, '+' + money(win), 'is-pos');
+    lastWinSet = true;
+    shipEl.classList.remove('is-gone', 'is-idle');
+    shipEl.classList.add('is-cashed');
+    screenEl.dataset.mine = 'cashed';
+    flashEl.classList.remove('flash-crash', 'flash-cash');
+    void flashEl.offsetWidth;
+    var hp = lastHead || drawScene(0);
+    if (hp) {
+      flashEl.style.setProperty('--fx', Math.round((hp.x / (canvas.clientWidth || 1)) * 100) + '%');
+      flashEl.style.setProperty('--fy', Math.round((hp.y / (canvas.clientHeight || 1)) * 100) + '%');
+      emitTrail(hp.x, hp.y, hp.angle || 0, 30, 'cash');
+    }
+    flashEl.classList.add('flash-cash');
+    soundCash();
+    updateActionButton();
+    renderLive();
+  }
+
+  function endCashFx() {
+    cashFx = null;
+    screenEl.removeAttribute('data-mine');
+    if (state === 'running') {
+      shipEl.classList.remove('is-cashed');
+      multEl.classList.remove('is-cash');
+      lastMultText = '';
+      headlineEl.textContent = 'EN VUELO';
+      statusEl.textContent = round ? runningStatusText() : 'En vuelo';
+      subEl.textContent = myBet && myBet.status === 'placed'
+        ? 'Cobro actual: ' + money(Math.round(myBet.betCents * liveMult))
+        : (myBet && myBet.status === 'cashed_out' ? 'Ya cobraste · mirando la ronda' : 'Modo espectador · la ronda sigue');
+      updateActionButton();
+    }
+  }
+
+  /* ---------- Snapshot y eventos SSE ---------- */
+
+  function applySnapshot(s) {
+    if (!s) return;
+    syncClock(s.serverNow);
+    if (typeof s.k === 'number' && s.k > 0) K = s.k;
+    if (typeof s.waitMs === 'number' && s.waitMs > 0) WAIT_MS = s.waitMs;
+    if (typeof s.crashedMs === 'number' && s.crashedMs > 0) CRASHED_MS = s.crashedMs;
+    if (typeof s.balanceCents === 'number') setBalance(s.balanceCents);
+    if (Array.isArray(s.history)) { pillsHistory = s.history; renderPills(); }
+    if (Array.isArray(s.myHistory)) {
+      myHistory = s.myHistory;
+      if (!lastWinSet && myHistory.length) reflectLastWin(myHistory[0]);
+      renderMyHistory();
+    }
+    phaseEndsAt = Number(s.phaseEndsAt) || 0;
+    var prevRoundId = round ? Number(round.roundId) : null;
+    myBet = s.myBet || null;
+    liveBets = Array.isArray(s.bets) ? s.bets : [];
+    round = s.round || null;
+    var roundChanged = Number(s.roundId) !== prevRoundId;
+    if (s.phase === 'running') {
+      seedInfo = null;
+      tickElapsed = Number(s.elapsedMs) || 0;
+      lastTickPerf = performance.now();
+      if (state !== 'running' || roundChanged) enterRunning(false);
+    } else if (s.phase === 'crashed') {
+      if (!(state === 'crashed' && !roundChanged)) {
+        applyCrashed({
+          roundId: s.roundId,
+          roundNumber: s.roundNumber,
+          crashPoint: s.crashPoint,
+          seed: s.seed,
+          seedHash: s.seedHash,
+          bets: s.bets,
+          history: s.history,
+          elapsedMs: s.elapsedMs
+        });
+      } else if (s.seed) {
+        seedInfo = { seed: s.seed, seedHash: s.seedHash, crashPoint: s.crashPoint };
+      }
+    } else {
+      if (state !== 'waiting' || roundChanged) {
+        enterWaiting();
+      } else {
+        updateFairbar();
+      }
+    }
+    updateActionButton();
+    renderLive();
+    updateFairbar();
+    updateFairPop();
+  }
+
+  function onWaitingEvent(d) {
+    syncClock(d.serverNow);
+    phaseEndsAt = Number(d.phaseEndsAt) || 0;
+    if (round && Number(round.roundId) === Number(d.roundId) && state === 'waiting') return;
+    round = d.round || { roundId: Number(d.roundId), roundNumber: Number(d.roundNumber) };
+    myBet = null;
+    liveBets = [];
+    if (Array.isArray(d.history)) { pillsHistory = d.history; renderPills(); }
+    enterWaiting();
+  }
+
+  function onTickEvent(d) {
+    if (!d || d.phase !== 'running') return;
+    syncClock(d.serverNow);
+    if (!round || Number(round.roundId) !== Number(d.roundId)) { refreshSnapshot(); return; }
+    if (state === 'waiting') enterRunning(true);
+    if (state !== 'running') { refreshSnapshot(); return; }
+    tickElapsed = Number(d.elapsedMs) || 0;
+    lastTickPerf = performance.now();
+    if (typeof d.phaseEndsAt === 'number') phaseEndsAt = d.phaseEndsAt;
+  }
+
+  function upsertLiveBet(d) {
+    for (var i = 0; i < liveBets.length; i++) {
+      if (Number(liveBets[i].betId) === Number(d.betId)) return liveBets[i];
+    }
+    var b = {
+      betId: Number(d.betId),
+      name: d.name,
+      isBot: !!d.isBot,
+      betCents: Number(d.betCents),
+      autoCashoutX100: d.autoCashoutX100 == null ? null : Number(d.autoCashoutX100),
+      status: d.status || 'placed',
+      cashoutMultX100: null,
+      payoutCents: 0
+    };
+    liveBets.push(b);
+    return b;
+  }
+
+  function onBetEvent(d) {
+    if (!round || Number(d.roundId) !== Number(round.roundId)) return;
+    var b = upsertLiveBet(d);
+    b.name = d.name;
+    b.isBot = !!d.isBot;
+    b.betCents = Number(d.betCents);
+    b.autoCashoutX100 = d.autoCashoutX100 == null ? null : Number(d.autoCashoutX100);
+    renderLive();
+  }
+
+  function onCashoutEvent(d) {
+    if (!round || Number(d.roundId) !== Number(round.roundId)) return;
+    var b = upsertLiveBet(d);
+    b.status = 'cashed_out';
+    b.cashoutMultX100 = Number(d.multiplierX100);
+    b.payoutCents = Number(d.winCents);
+    renderLive();
+    if (myBet && Number(myBet.betId) === Number(d.betId)) {
+      myBet.status = 'cashed_out';
+      myBet.cashoutMult = Number(d.multiplier);
+      myBet.cashoutMultX100 = Number(d.multiplierX100);
+      myBet.payoutCents = Number(d.winCents);
+      handleMyCashout(d);
+    }
+  }
+
+  function onCrashedEvent(d) {
+    syncClock(d.serverNow);
+    applyCrashed(d);
+  }
+
+  function setConnected(ok) {
+    connected = !!ok;
+    offlineEl.hidden = connected;
+    updateActionButton();
+  }
+
+  function connectStream() {
+    if (typeof EventSource === 'undefined') {
+      setConnected(false);
+      resultEl.textContent = 'Este navegador no soporta SSE (EventSource).';
+      return;
+    }
+    try {
+      if (sse) sse.close();
+    } catch (e) { /* nada */ }
+    sse = new EventSource('/api/crash/stream');
+    sse.onopen = function () { if (!connected) setConnected(true); };
+    sse.onerror = function () { if (connected) setConnected(false); };
+    sse.addEventListener('state', function (ev) {
+      try {
+        var d = JSON.parse(ev.data);
+        setConnected(true);
+        applySnapshot(d);
+      } catch (e) { /* evento inválido */ }
+    });
+    sse.addEventListener('waiting', function (ev) {
+      try { onWaitingEvent(JSON.parse(ev.data)); } catch (e) { /* evento inválido */ }
+    });
+    sse.addEventListener('tick', function (ev) {
+      try { onTickEvent(JSON.parse(ev.data)); } catch (e) { /* evento inválido */ }
+    });
+    sse.addEventListener('bet', function (ev) {
+      try { onBetEvent(JSON.parse(ev.data)); } catch (e) { /* evento inválido */ }
+    });
+    sse.addEventListener('cashout', function (ev) {
+      try { onCashoutEvent(JSON.parse(ev.data)); } catch (e) { /* evento inválido */ }
+    });
+    sse.addEventListener('crashed', function (ev) {
+      try { onCrashedEvent(JSON.parse(ev.data)); } catch (e) { /* evento inválido */ }
+    });
+  }
+
+  async function refreshSnapshot() {
+    try {
+      var res = await fetch('/api/crash/state', { headers: { 'Accept': 'application/json' } });
+      if (!res.ok) return;
+      var p = await res.json();
+      applySnapshot(p);
+    } catch (e) { /* SSE reintenta */ }
+  }
+
+  /* ---------- Historial: pills globales + mis rondas ---------- */
+
+  function rangeClass(cp) {
+    if (cp >= 10) return 'mega';
+    if (cp >= 5) return 'high';
+    if (cp >= 2) return 'mid';
+    return 'low';
+  }
+
+  function renderPills() {
+    pillsEl.innerHTML = '';
+    historyCount.textContent = pillsHistory.length + ' de 15';
+    if (!pillsHistory.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted small crash-pills-empty';
+      empty.textContent = 'Todavía no hay rondas terminadas.';
+      pillsEl.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < pillsHistory.length; i++) {
+      var h = pillsHistory[i];
+      var cp = Number(h.crashPoint);
+      if (!isFinite(cp) || cp < 1) cp = 1;
+      var li = document.createElement('li');
+      li.className = 'crash-pill crash-pill-' + rangeClass(cp) + (i === 0 && h.fresh ? ' is-new' : '');
+      li.title = 'Ronda #' + (h.roundNumber != null ? h.roundNumber : '?') + ' · crash ' + cp.toFixed(2) + '×';
+      li.setAttribute('aria-label', li.title);
+      var val = document.createElement('span');
+      val.textContent = cp.toFixed(2) + '×';
+      li.appendChild(val);
+      pillsEl.appendChild(li);
+    }
+  }
+
+  function renderMyHistory() {
+    historyEl.innerHTML = '';
+    if (!myHistory.length) {
+      var tr0 = document.createElement('tr');
+      var td0 = document.createElement('td');
+      td0.colSpan = 4;
+      td0.className = 'crash-table-empty muted small';
+      td0.textContent = 'Todavía no jugaste ninguna ronda.';
+      tr0.appendChild(td0);
+      historyEl.appendChild(tr0);
+      return;
+    }
+    myHistory.forEach(function (h, idx) {
+      var cashed = h.status === 'cashed_out';
+      var tr = document.createElement('tr');
+      tr.className = 'crash-row ' + (cashed ? 'is-win' : 'is-bust') + (idx === 0 && h._new ? ' is-new' : '');
+      var tdR = document.createElement('td');
+      tdR.textContent = '#' + (h.roundNumber != null ? h.roundNumber : '?');
+      var tdB = document.createElement('td');
+      tdB.textContent = money(h.betCents);
+      var tdM = document.createElement('td');
+      var strong = document.createElement('strong');
+      strong.className = 'crash-row-mult ' + (cashed ? 'pos' : 'neg');
+      strong.textContent = cashed ? Number(h.cashoutMult).toFixed(2) + '×' : Number(h.crashPoint).toFixed(2) + '×';
+      tdM.appendChild(strong);
+      var tdW = document.createElement('td');
+      tdW.className = 'ta-r crash-row-win ' + (cashed ? 'pos' : 'neg');
+      tdW.textContent = cashed ? '+' + money(h.payoutCents) : '−' + money(h.betCents);
+      tr.title = cashed
+        ? 'Ronda #' + h.roundNumber + ' · cobraste a ' + Number(h.cashoutMult).toFixed(2) + '× · crash en ' + Number(h.crashPoint).toFixed(2) + '×'
+        : 'Ronda #' + h.roundNumber + ' · CRASHED @ ' + Number(h.crashPoint).toFixed(2) + '× · sin cobro';
+      tr.appendChild(tdR);
+      tr.appendChild(tdB);
+      tr.appendChild(tdM);
+      tr.appendChild(tdW);
+      historyEl.appendChild(tr);
+    });
+  }
+
+  function reflectLastWin(h) {
+    if (!h) return;
+    if (h.status === 'cashed_out') setStat(lastWinEl, '+' + money(h.payoutCents), 'is-pos');
+    else setStat(lastWinEl, '−' + money(h.betCents), 'is-neg');
+  }
+
+  function renderLive() {
+    liveEl.innerHTML = '';
+    var count = liveBets.length;
+    liveCountEl.textContent = count + (count === 1 ? ' apuesta' : ' apuestas');
+    if (!count) {
+      var tr0 = document.createElement('tr');
+      var td0 = document.createElement('td');
+      td0.colSpan = 4;
+      td0.className = 'crash-table-empty muted small';
+      td0.textContent = (state === 'waiting') ? 'Esperando apuestas de la ronda…' : 'Nadie apostó en esta ronda.';
+      tr0.appendChild(td0);
+      liveEl.appendChild(tr0);
+      return;
+    }
+    liveBets.forEach(function (b) {
+      var tr = document.createElement('tr');
+      var mine = myBet && Number(myBet.betId) === Number(b.betId);
+      tr.className = 'crash-row' + (mine ? ' is-me' : '') + (b.isBot ? ' is-bot' : '');
+      var tdName = document.createElement('td');
+      tdName.className = 'crash-row-name';
+      var nm = document.createElement('span');
+      nm.className = 'crash-live-name';
+      nm.textContent = b.name;
+      tdName.appendChild(nm);
+      if (mine) {
+        var meTag = document.createElement('span');
+        meTag.className = 'crash-me-tag';
+        meTag.textContent = 'vos';
+        tdName.appendChild(meTag);
+      }
+      if (b.isBot) {
+        var botTag = document.createElement('span');
+        botTag.className = 'crash-demo-tag';
+        botTag.textContent = 'demo';
+        tdName.appendChild(botTag);
+      }
+      var tdBet = document.createElement('td');
+      tdBet.textContent = money(b.betCents);
+      var tdMult = document.createElement('td');
+      var tdWin = document.createElement('td');
+      tdWin.className = 'ta-r crash-row-win';
+      if (b.status === 'cashed_out') {
+        var s = document.createElement('strong');
+        s.className = 'crash-row-mult pos';
+        s.textContent = (Number(b.cashoutMultX100) / 100).toFixed(2) + '×';
+        tdMult.appendChild(s);
+        tdWin.classList.add('pos');
+        tdWin.textContent = '+' + money(b.payoutCents);
+      } else if (b.status === 'lost') {
+        var s2 = document.createElement('span');
+        s2.className = 'crash-row-mult neg';
+        s2.textContent = '—';
+        tdMult.appendChild(s2);
+        tdWin.classList.add('neg');
+        tdWin.textContent = '−' + money(b.betCents);
+      } else if (b.status === 'void') {
+        var s3 = document.createElement('span');
+        s3.className = 'muted';
+        s3.textContent = 'anulada';
+        tdMult.appendChild(s3);
+        tdWin.classList.add('muted');
+        tdWin.textContent = '—';
+      } else {
+        var s4 = document.createElement('span');
+        s4.className = 'muted';
+        s4.textContent = 'en vuelo';
+        tdMult.appendChild(s4);
+        if (b.autoCashoutX100 != null) {
+          var tag = document.createElement('span');
+          tag.className = 'crash-auto-tag';
+          tag.textContent = 'auto ' + (Number(b.autoCashoutX100) / 100).toFixed(2) + '×';
+          tdMult.appendChild(tag);
+        }
+        tdWin.classList.add('muted');
+        tdWin.textContent = state === 'waiting' ? 'esperando' : '…';
+      }
+      tr.appendChild(tdName);
+      tr.appendChild(tdBet);
+      tr.appendChild(tdMult);
+      tr.appendChild(tdWin);
+      liveEl.appendChild(tr);
+    });
+  }
+
+  /* ---------- Loop de animación (siempre activo, liviano) ---------- */
+
+  function frame(ts) {
+    rafId = requestAnimationFrame(frame);
+    var nowP = typeof ts === 'number' ? ts : performance.now();
+    var dt = lastFrame ? Math.min(0.05, Math.max(0, (nowP - lastFrame) / 1000)) : 0.016;
+    lastFrame = nowP;
+
+    if (cashFx && nowP >= cashFx.until) endCashFx();
+    var ease = takeoffEase(nowP);
+
+    if (state === 'waiting' && round) {
+      var remainMs = Math.max(0, phaseEndsAt - nowServer());
+      var finalSec = remainMs > 0 && remainMs <= 3000;
+      if (finalSec !== lastFinal) {
+        lastFinal = finalSec;
+        screenEl.classList.toggle('is-final', finalSec);
+        if (finalSec) {
+          lastCountText = '';
+          statusEl.textContent = compactUI() ? '¡A despegar!' : '¡Preparate para despegar!';
+        } else {
+          statusEl.textContent = round ? waitingStatusText() : 'Esperando apuestas';
+          subEl.textContent = 'Para el despegue · apostá ahora';
+          lastMultText = '';
+        }
+      }
+      if (finalSec) {
+        var digit = String(Math.ceil(remainMs / 1000));
+        if (digit !== lastCountText) {
+          lastCountText = digit;
+          countEl.textContent = digit;
+          countEl.classList.remove('is-go');
+          countEl.classList.remove('is-pop');
+          void countEl.offsetWidth;
+          countEl.classList.add('is-pop');
+          if (!REDUCED) blip(570 + (3 - Number(digit)) * 110, 0.12, 'sine', 0.05, 0);
+        }
+      }
+      var txt = (remainMs / 1000).toFixed(1) + 's';
+      if (txt !== lastMultText) {
+        lastMultText = txt;
+        multEl.textContent = txt;
+        multEl.classList.add('is-countdown');
+        multEl.classList.remove('is-cash', 'is-crash');
+        multEl.style.color = '#fde68a';
+        multEl.style.setProperty('--mc-glow', 'rgba(253, 230, 138, 0.45)');
+        subEl.textContent = remainMs > 0 ? (finalSec ? 'Últimos segundos · se cierran las apuestas' : 'Para el despegue · apostá ahora') : 'Despegando…';
+      }
+    } else if (state === 'running' && round) {
+      // Reloj visual suavizado: se interpola con rAF entre ticks SSE usando K y elapsedMs.
+      var elapsed = tickElapsed + Math.max(0, performance.now() - lastTickPerf);
+      if (elapsed < 0) elapsed = 0;
+      liveElapsedMs = elapsed;
+      var raw = Math.exp((K * elapsed) / 1000);
+      var mult = Math.max(1, Math.floor(raw * 100 + 1e-9) / 100);
+      liveMult = mult;
+      if (!cashFx) {
+        var mtxt = mult.toFixed(2) + '×';
+        if (mtxt !== lastMultText) {
+          lastMultText = mtxt;
+          multEl.textContent = mtxt;
+          multEl.classList.remove('is-countdown', 'is-cash', 'is-crash');
+          applyMultColor(mult);
+        }
+        if (myBet && myBet.status === 'placed') {
+          var potTxt = money(Math.round(myBet.betCents * mult));
+          if (potTxt !== lastPotText) {
+            lastPotText = potTxt;
+            if (!cashoutPending) {
+              potentialEl.textContent = potTxt;
+              potentialEl.classList.remove('is-pos', 'is-neg');
+              potentialEl.classList.add('is-live');
+              btnSub.textContent = potTxt;
+            }
+          }
+        }
+      }
+    }
+
+    // Fondo en parallax: estrellas y nebulosa se desplazan hacia atrás; la nave queda centrada.
+    var speed = 0;
+    if (state === 'running' && round) {
+      var prog = Math.min(1, liveElapsedMs / 2600);
+      var boost = Math.min(1, Math.max(0, (liveMult - 1) / 3));
+      speed = (16 + 74 * prog + 175 * boost) * (0.18 + 0.82 * ease);
+    } else if (state === 'waiting') {
+      speed = connected ? 11 : 0;
+    }
+    if (!REDUCED) {
+      travel += speed * dt;
+      if (state === 'running') dashPhase += dt * (42 + 190 * Math.min(1, Math.max(0, (liveMult - 1) / 2.5)) + 120 * ease);
+      else if (state === 'waiting') dashPhase += dt * 14;
+      for (var s = 0; s < starLayers.length; s++) {
+        var layer = starLayers[s];
+        if (!layer.el) continue;
+        var off = (travel * layer.factor) % layer.tile;
+        layer.el.style.transform = 'translate3d(' + (-off).toFixed(2) + 'px,' + off.toFixed(2) + 'px,0)';
+      }
+      if (nebulaEl) {
+        var nx = Math.sin(travel / 340) * 20 - 6;
+        var ny = Math.cos(travel / 430) * 12 + 2;
+        nebulaEl.style.transform = 'translate3d(' + nx.toFixed(2) + 'px,' + ny.toFixed(2) + 'px,0) scale(1.08)';
+      }
+    }
+
+    stepParticles(dt);
+    lastHead = drawScene(dt);
+  }
+
+  /* ---------- Acciones ---------- */
+
+  async function placeBet() {
+    if (betPending || state !== 'waiting' || myBet) return;
+    showError('');
+    var betCents = parseBetToCents(input.value);
+    if (betCents === null || betCents < MIN_BET || betCents > MAX_BET) {
+      showError('Apuesta inválida: tiene que estar entre ' + money(MIN_BET) + ' y ' + money(MAX_BET) + ' (por ejemplo 0,10 o 5,00).');
+      return;
+    }
+    if (autoState.invalid) {
+      showError('Objetivo de auto-cobro inválido: tiene que estar entre 1,01× y 1000× (por ejemplo 1,50×).');
+      if (autoEl.checked && parseTargetInput(autoTargetEl) === null) autoTargetEl.focus();
+      else autoTarget2El.focus();
+      return;
+    }
+    var autoX100 = autoState.min !== null ? Math.round(autoState.min * 100) : undefined;
+    betPending = true;
+    updateActionButton();
+    var httpOk = false;
+    var payload = null;
+    try {
+      var body = { betCents: betCents };
+      if (autoX100 !== undefined) body.autoCashoutX100 = autoX100;
+      var res = await fetch('/api/crash/bet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      httpOk = res.ok;
+      try { payload = await res.json(); } catch (e) { payload = null; }
+    } catch (e) {
+      payload = { error: { code: 'NETWORK', message: 'No se pudo conectar con el servidor. Probá de nuevo.' } };
+    }
+    betPending = false;
+    if (payload && typeof payload.balanceCents === 'number') setBalance(payload.balanceCents);
+    if (!httpOk || !payload || payload.error || !payload.betId) {
+      var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo iniciar la ronda.' };
+      var msg = err.code === 'INSUFFICIENT_FUNDS'
+        ? 'Saldo insuficiente para esta apuesta.'
+        : (err.code === 'ACCOUNT_FROZEN' ? 'Tu cuenta está congelada: no podés jugar.'
+          : (err.code === 'ALREADY_BET' ? 'Ya apostaste en esta ronda. Esperá el próximo vuelo.'
+            : (err.code === 'BETTING_CLOSED' ? 'Las apuestas están cerradas: esperá el próximo vuelo.'
+              : (err.message || 'No se pudo realizar la apuesta.'))));
+      showError(msg);
+      if (payload && (payload.rolledBack || err.code === 'ALREADY_BET' || err.code === 'BETTING_CLOSED')) refreshSnapshot();
+      updateActionButton();
+      return;
+    }
+    myBet = {
+      betId: Number(payload.betId),
+      betCents: Number(payload.betCents),
+      autoCashoutX100: payload.autoCashoutX100 == null ? null : Number(payload.autoCashoutX100),
+      status: 'placed',
+      cashoutMult: null,
+      payoutCents: 0
+    };
+    if (typeof payload.phaseEndsAt === 'number') phaseEndsAt = payload.phaseEndsAt;
+    upsertLiveBet({ betId: payload.betId, name: 'Vos', isBot: false, betCents: payload.betCents, autoCashoutX100: payload.autoCashoutX100, status: 'placed' });
+    resultEl.classList.remove('is-win', 'is-lost');
+    resultEl.textContent = 'Apuesta de ' + money(payload.betCents) + ' realizada' + (payload.autoCashoutX100 != null ? ' · auto-cobro ' + (Number(payload.autoCashoutX100) / 100).toFixed(2) + '×' : '') + '. Esperando el despegue.';
+    soundBet();
+    updateActionButton();
+    renderLive();
+  }
+
+  async function cashout() {
+    if (state !== 'running' || !myBet || myBet.status !== 'placed' || cashoutPending) return;
+    cashoutPending = true;
+    showError('');
+    updateActionButton();
+    var httpOk = false;
+    var payload = null;
+    try {
+      var res = await fetch('/api/crash/cashout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      httpOk = res.ok;
+      try { payload = await res.json(); } catch (e) { payload = null; }
+    } catch (e) {
+      payload = { error: { code: 'NETWORK', message: 'No se pudo conectar con el servidor. Probá de nuevo.' } };
+    }
+    cashoutPending = false;
+    if (payload && typeof payload.balanceCents === 'number') setBalance(payload.balanceCents);
+
+    if (!httpOk || !payload || payload.error) {
+      var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el cobro.' };
+      if (payload && payload.rolledBack) {
+        showError(err.message || 'No se pudo acreditar el premio. Te devolvimos la apuesta.');
+        refreshSnapshot();
+        return;
+      }
+      if (err.code === 'NO_ACTIVE_ROUND' || err.code === 'ROUND_NOT_RUNNING' || err.code === 'ROUND_ACTIVE') {
+        refreshSnapshot();
+        return;
+      }
+      showError(err.message || 'No se pudo completar el cobro.');
+      updateActionButton();
+      return;
+    }
+    if (payload.busted) {
+      refreshSnapshot();
+      return;
+    }
+    if (myBet && Number(myBet.betId) === Number(payload.betId)) {
+      myBet.status = 'cashed_out';
+      myBet.cashoutMult = Number(payload.multiplier);
+      myBet.cashoutMultX100 = Math.round(Number(payload.multiplier) * 100);
+      myBet.payoutCents = Number(payload.winCents);
+      var lb = upsertLiveBet({ betId: payload.betId, name: 'Vos', isBot: false, betCents: payload.betCents, status: 'placed' });
+      lb.status = 'cashed_out';
+      lb.cashoutMultX100 = Math.round(Number(payload.multiplier) * 100);
+      lb.payoutCents = Number(payload.winCents);
+      handleMyCashout({ betId: payload.betId, multiplier: payload.multiplier, winCents: payload.winCents, betCents: payload.betCents });
+    }
+    updateActionButton();
+    renderLive();
+  }
+
+  /* ---------- Herramientas del escenario ---------- */
+
+  function closeHelp() {
+    helpPop.hidden = true;
+    helpBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  soundBtn.addEventListener('click', function () {
+    soundOn = !soundOn;
+    soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    if (soundOn) blip(660, 0.09, 'sine', 0.05, 0);
+  });
+
+  helpBtn.addEventListener('click', function () {
+    var open = helpPop.hidden;
+    helpPop.hidden = !open;
+    helpBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && !fairPop.hidden) toggleFairPop(false);
+  });
+
+  fairToolBtn.addEventListener('click', function () { toggleFairPop(); });
+  fairBtnEl.addEventListener('click', function () { toggleFairPop(); });
+  fairVerifyBtn.addEventListener('click', function () { verifyFair(); });
+
+  document.addEventListener('click', function (ev) {
+    if (!helpPop.hidden && !helpPop.contains(ev.target) && !helpBtn.contains(ev.target)) closeHelp();
+    if (!fairPop.hidden && !fairPop.contains(ev.target) && !fairToolBtn.contains(ev.target) && !fairBtnEl.contains(ev.target)) {
+      toggleFairPop(false);
+    }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      if (!helpPop.hidden) closeHelp();
+      if (!fairPop.hidden) toggleFairPop(false);
+    }
+  });
+
+  if (fsBtn) {
+    if (!document.fullscreenEnabled || !arenaEl.requestFullscreen) {
+      fsBtn.hidden = true;
+    } else {
+      fsBtn.addEventListener('click', function () {
+        try {
+          if (document.fullscreenElement) {
+            document.exitFullscreen();
+          } else {
+            var p = arenaEl.requestFullscreen();
+            if (p && p.catch) p.catch(function () {});
+          }
+        } catch (e) { /* pantalla completa opcional */ }
+      });
+      document.addEventListener('fullscreenchange', function () {
+        var on = document.fullscreenElement === arenaEl;
+        fsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        fsBtn.setAttribute('aria-label', on ? 'Salir de pantalla completa' : 'Pantalla completa');
+        fsBtn.title = on ? 'Salir de pantalla completa' : 'Pantalla completa';
+        setTimeout(resizeCanvas, 60);
+      });
+    }
+  }
+
+  /* ---------- Tabs de la sala ---------- */
+
+  function setTab(which) {
+    var isLive = which === 'live';
+    tabLive.classList.toggle('is-active', isLive);
+    tabMine.classList.toggle('is-active', !isLive);
+    tabLive.setAttribute('aria-selected', isLive ? 'true' : 'false');
+    tabMine.setAttribute('aria-selected', isLive ? 'false' : 'true');
+    tabLive.tabIndex = isLive ? 0 : -1;
+    tabMine.tabIndex = isLive ? -1 : 0;
+    paneLive.hidden = !isLive;
+    paneMine.hidden = isLive;
+  }
+  tabLive.addEventListener('click', function () { setTab('live'); });
+  tabMine.addEventListener('click', function () { setTab('mine'); });
+
+  /* ---------- Eventos del formulario ---------- */
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (state === 'running') {
+      if (myBet && myBet.status === 'placed') cashout();
+      return;
+    }
+    if (state !== 'waiting') return;
+    placeBet();
+  });
+
+  for (var i = 0; i < quickBtns.length; i++) {
+    quickBtns[i].addEventListener('click', function (ev) {
+      if (state !== 'waiting' || myBet) return;
+      var cents = Number(ev.currentTarget.dataset.cents);
+      input.value = (cents / 100).toFixed(2);
+      for (var j = 0; j < quickBtns.length; j++) {
+        var active = quickBtns[j] === ev.currentTarget;
+        quickBtns[j].classList.toggle('is-active', active);
+        quickBtns[j].setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      showError('');
+      updateActionButton();
+    });
+  }
+
+  input.addEventListener('input', function () {
+    for (var j = 0; j < quickBtns.length; j++) {
+      quickBtns[j].classList.remove('is-active');
+      quickBtns[j].setAttribute('aria-pressed', 'false');
+    }
+    showError('');
+    if (state === 'waiting' && !myBet) updateActionButton();
+  });
+
+  function onAutoChange() {
+    showError('');
+    computeAutoState();
+    syncAutoLock();
+  }
+  autoEl.addEventListener('change', onAutoChange);
+  auto2El.addEventListener('change', onAutoChange);
+  autoTargetEl.addEventListener('input', onAutoChange);
+  autoTarget2El.addEventListener('input', onAutoChange);
+
+  window.addEventListener('resize', resizeCanvas);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      resizeCanvas();
+      if (connected) refreshSnapshot();
+    }
+  });
+  window.addEventListener('pagehide', function () {
+    try { if (sse) sse.close(); } catch (e) { /* nada */ }
+  });
+
+  /* ---------- Nave: sprite de la portada con fallback al SVG propio ---------- */
+
+  function enableShipImg() {
+    if (!shipImgEl) return;
+    shipImgOk = true;
+    shipEl.classList.add('has-img');
+    if (shipImgEl.naturalWidth && shipImgEl.naturalHeight) {
+      shipEl.style.aspectRatio = shipImgEl.naturalWidth + ' / ' + shipImgEl.naturalHeight;
+      shipEl.style.transformOrigin = (SHIP_PIVOT_U * 100).toFixed(2) + '% ' + (SHIP_PIVOT_V * 100).toFixed(2) + '%';
+    }
+    resizeCanvas();
+  }
+  function disableShipImg() {
+    shipImgOk = false;
+    shipEl.classList.remove('has-img');
+    resizeCanvas();
+  }
+  if (shipImgEl) {
+    if (shipImgEl.complete && shipImgEl.naturalWidth > 0) enableShipImg();
+    else {
+      shipImgEl.addEventListener('load', enableShipImg);
+      shipImgEl.addEventListener('error', disableShipImg);
+    }
+  }
+
+  /* ---------- Init ---------- */
+
+  computeAutoState();
+  updateActionButton();
+  renderPills();
+  renderMyHistory();
+  renderLive();
+  resizeCanvas();
+  rafId = requestAnimationFrame(frame);
+  connectStream();
+})();
+</script>`;
+  return layout({ title: CRASH_GAME_NAME, user, body, active: 'crash' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Juego propio: Ruleta europea                                       */
+/* ------------------------------------------------------------------ */
+
+function pageRuleta(user) {
+  const cfgJson = JSON.stringify({
+    minChip: RULETA_MIN_CHIP,
+    maxChip: RULETA_MAX_CHIP,
+    maxBets: RULETA_MAX_BETS,
+  }).replaceAll('<', '\\u003c');
+  const wheelJson = JSON.stringify(RULETA_WHEEL_ORDER).replaceAll('<', '\\u003c');
+  const redsJson = JSON.stringify(RULETA_RED_NUMBERS).replaceAll('<', '\\u003c');
+  const rtpPct = `${(RULETA_RTP * 100).toFixed(2).replace('.', ',')} %`;
+  const chipMoney = (cents) => `$${(cents / 100).toFixed(2).replace('.', ',')}`;
+
+  const cellClass = (n) =>
+    n === 0 ? 'is-green' : RULETA_RED_NUMBERS.includes(n) ? 'is-red' : 'is-black';
+
+  const numCell = (n) => `<button type="button" class="rlt-cell rlt-num ${cellClass(n)}"
+            data-bet-type="straight" data-bet-value="${n}"
+            title="Pleno ${n} · paga 35:1 · clic para sumar ficha, clic derecho para quitar"
+            aria-label="Pleno al ${n}"><span class="rlt-num-label">${n}</span><span class="rlt-stack" aria-hidden="true"></span></button>`;
+
+  const gridRows = [3, 2, 1]
+    .map((col) => {
+      let cells = '';
+      for (let n = col; n <= 36; n += 3) cells += numCell(n);
+      cells += `<button type="button" class="rlt-cell rlt-col" data-bet-type="column" data-bet-value="${col}"
+            title="Columna ${col} · paga 2:1 · clic para sumar ficha, clic derecho para quitar"
+            aria-label="Columna ${col}, paga 2 a 1"><span class="rlt-num-label">2:1</span><span class="rlt-stack" aria-hidden="true"></span></button>`;
+      return cells;
+    })
+    .join('');
+
+  const dozenLabels = ['1ª docena · 1-12', '2ª docena · 13-24', '3ª docena · 25-36'];
+  const dozensHtml = dozenLabels
+    .map(
+      (label, i) => `<button type="button" class="rlt-cell rlt-out" data-bet-type="dozen" data-bet-value="${i + 1}"
+            title="Docena ${i + 1} · paga 2:1 · clic para sumar ficha, clic derecho para quitar"
+            aria-label="Docena ${i + 1}, paga 2 a 1"><span class="rlt-num-label">${label} <em>2:1</em></span><span class="rlt-stack" aria-hidden="true"></span></button>`,
+    )
+    .join('');
+
+  const outside = [
+    ['low', '1-18', 'Falta (1 a 18) · paga 1:1'],
+    ['even', 'PAR', 'Par · paga 1:1'],
+    ['red', 'ROJO', 'Rojo · paga 1:1'],
+    ['black', 'NEGRO', 'Negro · paga 1:1'],
+    ['odd', 'IMPAR', 'Impar · paga 1:1'],
+    ['high', '19-36', 'Pasa (19 a 36) · paga 1:1'],
+  ];
+  const outsideHtml = outside
+    .map(([type, label, aria]) => {
+      const cls = type === 'red' ? ' is-red' : type === 'black' ? ' is-black' : '';
+      return `<button type="button" class="rlt-cell rlt-out${cls}" data-bet-type="${type}"
+            title="${aria} · clic para sumar ficha, clic derecho para quitar"
+            aria-label="${aria}"><span class="rlt-num-label">${label}</span><span class="rlt-stack" aria-hidden="true"></span></button>`;
+    })
+    .join('');
+
+  const chipBtns = [10, 50, 100, 500]
+    .map(
+      (c) =>
+        `<button type="button" class="rlt-chip-btn${c === 10 ? ' is-active' : ''}" data-cents="${c}" aria-label="Ficha de ${chipMoney(c)}"><i class="rlt-chip-dot c-${c}" aria-hidden="true"></i><span>${chipMoney(c)}</span></button>`,
+    )
+    .join('');
+
+  const payRows = [
+    ['Pleno (1 número)', '35:1', '×36', '1'],
+    ['Rojo / Negro', '1:1', '×2', '18'],
+    ['Par / Impar', '1:1', '×2', '18'],
+    ['Falta / Pasa', '1:1', '×2', '18'],
+    ['Docena', '2:1', '×3', '12'],
+    ['Columna', '2:1', '×3', '12'],
+  ]
+    .map(
+      (r) =>
+        `<tr><td>${r[0]}</td><td class="num">${r[1]}</td><td class="num">${r[2]}</td><td class="num">${r[3]}</td></tr>`,
+    )
+    .join('');
+
+  const body = `
+  <section class="casino-head own-head">
+    <div class="casino-head-left">
+      <a class="btn btn-ghost btn-sm" href="/">${icon('arrow-left')} Volver al lobby</a>
+      <div class="casino-title">
+        <h1>${escapeHtml(RULETA_GAME_NAME)}</h1>
+        <p class="casino-badges">
+          <span class="badge badge-provider">${icon('roulette')} Demo Studio (propio)</span>
+          <span class="chip">37 números · un solo cero</span>
+          <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        </p>
+      </div>
+    </div>
+    <div class="casino-head-right">
+      <div class="balance-pill balance-pill-lg" title="Saldo real de tu billetera">
+        ${icon('wallet', 'balance-ico')}
+        <span class="balance-label">Saldo real</span>
+        <strong id="game-balance" class="num" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
+      </div>
+      <span class="badge18">+18</span>
+    </div>
+  </section>
+
+  <div class="own-banner" role="note">
+    ${icon('shield')}
+    <div>
+      <strong>Juego propio. Este SÍ usa tu saldo real de la demo.</strong>
+      <span class="own-banner-meta">Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</span>
+    </div>
+  </div>
+
+  <div class="own-layout">
+    <section class="card own-stage rlt-stage">
+      <div class="rlt-top">
+        <div class="rlt-wheel-wrap" aria-hidden="true">
+          <span class="rlt-wheel-pointer"></span>
+          <div class="rlt-wheel-orbit" id="rlt-wheel-orbit"><span class="rlt-ball" id="rlt-ball"></span></div>
+          <svg id="rlt-wheel" class="rlt-wheel" viewBox="0 0 440 440" role="img" aria-label="Rueda de la ruleta europea"></svg>
+          <span class="rlt-wheel-hub">${icon('roulette')}</span>
+        </div>
+        <div class="rlt-readout">
+          <span class="own-result-label">${icon('trophy')} Último resultado</span>
+          <div class="rlt-result-ball" id="rlt-result-ball" data-color="none" aria-live="polite">—</div>
+          <div class="own-result" id="rlt-result" role="status" aria-live="polite">Elegí tus fichas y girá.</div>
+          <div class="rlt-totals">
+            <div class="rlt-total"><span>Total apostado</span><strong id="rlt-total-bet" class="num">$0,00</strong></div>
+            <div class="rlt-total"><span>Último premio</span><strong id="rlt-last-win" class="num">$0,00</strong></div>
+          </div>
+          <div class="alert alert-error own-error rlt-error" id="rlt-error" role="alert" hidden></div>
+        </div>
+      </div>
+
+      <form class="rlt-controls" id="rlt-form" novalidate>
+        <div class="own-quick-wrap">
+          <span class="filter-label">Valor de la ficha</span>
+          <div class="rlt-chips" id="rlt-chips" role="group" aria-label="Valor de la ficha">${chipBtns}</div>
+        </div>
+        <div class="rlt-actions">
+          <button class="btn btn-primary btn-spin" id="rlt-spin" type="submit">GIRAR</button>
+          <button class="btn btn-ghost rlt-clear" id="rlt-clear" type="button">${icon('refresh')} Limpiar apuestas</button>
+        </div>
+      </form>
+
+      <div class="rlt-scroll">
+        <div class="rlt-board" id="rlt-board" aria-label="Mesa de apuestas de ruleta europea">
+          <button type="button" class="rlt-cell rlt-zero is-green" data-bet-type="straight" data-bet-value="0"
+                  title="Pleno al 0 (verde) · paga 35:1 · clic para sumar ficha, clic derecho para quitar"
+                  aria-label="Pleno al 0"><span class="rlt-num-label">0</span><span class="rlt-stack" aria-hidden="true"></span></button>
+          <div class="rlt-grid">${gridRows}</div>
+          <div class="rlt-dozens">${dozensHtml}</div>
+          <div class="rlt-outside">${outsideHtml}</div>
+        </div>
+      </div>
+      <p class="fineprint center">
+        Clic izquierdo suma una ficha del valor seleccionado · clic derecho quita la última ficha de esa casilla.
+        El 0 es verde y no paga chances simples (rojo/negro, par/impar, falta/pasa).
+        El cliente solo manda las fichas: el número lo sortea el servidor con <code>crypto.randomInt(37)</code>.
+      </p>
+    </section>
+
+    <aside class="own-side">
+      <div class="card own-history-card">
+        <div class="section-head tight">
+          <h2>${icon('clock')} Últimos 10 giros</h2>
+          <span class="muted small" id="rlt-history-count">0 de 10</span>
+        </div>
+        <ul class="own-history" id="rlt-history">
+          <li class="muted small own-history-empty">Todavía no giraste en esta sesión.</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="section-head tight">
+          <h2>Tabla de pagos</h2>
+          <span class="muted small">RTP ${rtpPct} %</span>
+        </div>
+        <div class="table-scroll">
+          <table class="table own-paytable">
+            <thead><tr><th>Apuesta</th><th class="num">Paga</th><th class="num">Total</th><th class="num">Números</th></tr></thead>
+            <tbody>${payRows}</tbody>
+          </table>
+        </div>
+        <p class="fineprint">
+          Ruleta europea de 37 números (0-36): un solo cero. Pago total = apuesta × multiplicador (incluye la apuesta).
+          RTP teórico 36/37 = ${rtpPct} % en todas las apuestas. El 0 es verde.
+        </p>
+      </div>
+    </aside>
+  </div>
+
+<script>
+(function () {
+  var CFG = ${cfgJson};
+  var WHEEL_ORDER = ${wheelJson};
+  var REDS = ${redsJson};
+  var STEP = 360 / WHEEL_ORDER.length;
+  var SPIN_MS = 2600;
+
+  var board = document.getElementById('rlt-board');
+  var form = document.getElementById('rlt-form');
+  var spinBtn = document.getElementById('rlt-spin');
+  var clearBtn = document.getElementById('rlt-clear');
+  var errorEl = document.getElementById('rlt-error');
+  var resultEl = document.getElementById('rlt-result');
+  var resultBall = document.getElementById('rlt-result-ball');
+  var totalBetEl = document.getElementById('rlt-total-bet');
+  var lastWinEl = document.getElementById('rlt-last-win');
+  var historyEl = document.getElementById('rlt-history');
+  var historyCount = document.getElementById('rlt-history-count');
+  var wheelEl = document.getElementById('rlt-wheel');
+  var orbitEl = document.getElementById('rlt-wheel-orbit');
+  var chipEls = Array.prototype.slice.call(document.querySelectorAll('.rlt-chip-btn'));
+  var balanceEls = [
+    document.getElementById('game-balance'),
+    document.querySelector('.topbar .balance-pill strong')
+  ].filter(Boolean);
+
+  var chipCents = 10;
+  var bets = []; // { type, value?, amountCents } — una entrada por ficha puesta
+  var spinning = false;
+  var history = [];
+  var wheelRotation = 0;
+  var ballRotation = 0;
+
+  var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
+  function money(cents) { return moneyFmt.format(cents / 100); }
+  function fmtChip(cents) {
+    if (cents % 100 === 0) return '$' + (cents / 100);
+    return '$' + (cents / 100).toFixed(2).replace('.', ',');
+  }
+  function delay(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  function setBalance(cents) {
+    for (var i = 0; i < balanceEls.length; i++) {
+      balanceEls[i].textContent = money(cents);
+      if (balanceEls[i].dataset.balanceCents !== undefined) {
+        balanceEls[i].dataset.balanceCents = String(cents);
+      }
+    }
+  }
+
+  function showError(message) {
+    if (!message) {
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+      return;
+    }
+    errorEl.innerHTML = '';
+    var ico = document.createElement('span');
+    ico.className = 'alert-ico';
+    ico.setAttribute('aria-hidden', 'true');
+    ico.innerHTML = '${icon('alert').replaceAll("'", "\\'")}';
+    var txt = document.createElement('span');
+    txt.textContent = message;
+    errorEl.appendChild(ico);
+    errorEl.appendChild(txt);
+    errorEl.hidden = false;
+  }
+
+  /* ---------- Rueda SVG propia ---------- */
+
+  function svgEl(name, attrs) {
+    var el = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (var key in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, key)) el.setAttribute(key, attrs[key]);
+    }
+    return el;
+  }
+
+  function polar(cx, cy, r, deg) {
+    var a = ((deg - 90) * Math.PI) / 180;
+    return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+  }
+
+  function sectorColor(n) {
+    if (n === 0) return '#15803d';
+    return REDS.indexOf(n) !== -1 ? '#b91c1c' : '#0f172a';
+  }
+
+  function annularSector(cx, cy, rIn, rOut, a0, a1) {
+    var p0 = polar(cx, cy, rOut, a0);
+    var p1 = polar(cx, cy, rOut, a1);
+    var p2 = polar(cx, cy, rIn, a1);
+    var p3 = polar(cx, cy, rIn, a0);
+    var large = a1 - a0 > 180 ? 1 : 0;
+    return 'M' + p0[0].toFixed(2) + ' ' + p0[1].toFixed(2) +
+      ' A' + rOut + ' ' + rOut + ' 0 ' + large + ' 1 ' + p1[0].toFixed(2) + ' ' + p1[1].toFixed(2) +
+      ' L' + p2[0].toFixed(2) + ' ' + p2[1].toFixed(2) +
+      ' A' + rIn + ' ' + rIn + ' 0 ' + large + ' 0 ' + p3[0].toFixed(2) + ' ' + p3[1].toFixed(2) + ' Z';
+  }
+
+  function buildWheel() {
+    if (!wheelEl) return;
+    while (wheelEl.firstChild) wheelEl.removeChild(wheelEl.firstChild);
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 214, fill: '#0b111d', stroke: 'rgba(245, 196, 81, 0.55)', 'stroke-width': 3 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 204, fill: '#131d31', stroke: '#1b2740', 'stroke-width': 4 }));
+    for (var i = 0; i < WHEEL_ORDER.length; i++) {
+      var num = WHEEL_ORDER[i];
+      var center = i * STEP;
+      wheelEl.appendChild(svgEl('path', {
+        d: annularSector(220, 220, 68, 198, center - STEP / 2, center + STEP / 2),
+        fill: sectorColor(num),
+        stroke: '#0a0e17',
+        'stroke-width': 1.4
+      }));
+      var pos = polar(220, 220, 158, center);
+      var txt = svgEl('text', {
+        x: pos[0].toFixed(2),
+        y: pos[1].toFixed(2),
+        fill: '#ffffff',
+        'font-size': 15,
+        'font-weight': 800,
+        'font-family': 'Segoe UI, system-ui, sans-serif',
+        'text-anchor': 'middle',
+        'dominant-baseline': 'central',
+        transform: 'rotate(' + center.toFixed(2) + ' ' + pos[0].toFixed(2) + ' ' + pos[1].toFixed(2) + ')'
+      });
+      txt.textContent = String(num);
+      wheelEl.appendChild(txt);
+    }
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 70, fill: '#111827', stroke: 'rgba(245, 196, 81, 0.65)', 'stroke-width': 3 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 54, fill: 'none', stroke: 'rgba(148, 163, 184, 0.28)', 'stroke-width': 1.5 }));
+    wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 202, fill: 'none', stroke: 'rgba(255, 255, 255, 0.1)', 'stroke-width': 1.5 }));
+  }
+
+  function animateWheel(number) {
+    var idx = WHEEL_ORDER.indexOf(number);
+    if (idx < 0) idx = 0;
+    var targetMod = (((-idx * STEP) % 360) + 360) % 360;
+    var currentMod = ((wheelRotation % 360) + 360) % 360;
+    var delta = (((targetMod - currentMod) % 360) + 360) % 360;
+    wheelRotation += 360 * 5 + delta;
+    if (wheelEl) wheelEl.style.transform = 'rotate(' + wheelRotation.toFixed(2) + 'deg)';
+    ballRotation -= 360 * 7 + 180;
+    if (orbitEl) orbitEl.style.transform = 'rotate(' + ballRotation.toFixed(2) + 'deg)';
+  }
+
+  /* ---------- Apuestas ---------- */
+
+  function totalBetCents() {
+    var t = 0;
+    for (var i = 0; i < bets.length; i++) t += bets[i].amountCents;
+    return t;
+  }
+
+  function renderBets() {
+    var cells = board ? board.querySelectorAll('[data-bet-type]') : [];
+    var totals = {};
+    for (var i = 0; i < bets.length; i++) {
+      var b = bets[i];
+      var key = b.type + ':' + (b.value === undefined ? '' : b.value);
+      totals[key] = (totals[key] || 0) + b.amountCents;
+    }
+    for (var j = 0; j < cells.length; j++) {
+      var cell = cells[j];
+      var ck = cell.dataset.betType + ':' + (cell.dataset.betValue === undefined ? '' : cell.dataset.betValue);
+      var amount = totals[ck] || 0;
+      var stack = cell.querySelector('.rlt-stack');
+      if (!stack) continue;
+      stack.innerHTML = '';
+      if (amount > 0) {
+        var chip = document.createElement('span');
+        chip.className = 'rlt-chip';
+        chip.textContent = fmtChip(amount);
+        stack.appendChild(chip);
+        cell.classList.add('has-chip');
+      } else {
+        cell.classList.remove('has-chip');
+      }
+    }
+    if (totalBetEl) totalBetEl.textContent = money(totalBetCents());
+    if (clearBtn) clearBtn.disabled = spinning || bets.length === 0;
+  }
+
+  function addBetFromCell(cell) {
+    if (spinning || !cell) return;
+    var type = cell.dataset.betType;
+    if (!type) return;
+    if (bets.length >= CFG.maxBets) {
+      showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
+      return;
+    }
+    var bet = { type: type, amountCents: chipCents };
+    if (cell.dataset.betValue !== undefined) bet.value = Number(cell.dataset.betValue);
+    bets.push(bet);
+    showError('');
+    renderBets();
+  }
+
+  function removeBetFromCell(cell) {
+    if (spinning || !cell) return;
+    var type = cell.dataset.betType;
+    var hasValue = cell.dataset.betValue !== undefined;
+    var value = hasValue ? Number(cell.dataset.betValue) : undefined;
+    for (var i = bets.length - 1; i >= 0; i--) {
+      if (bets[i].type === type && (!hasValue || bets[i].value === value)) {
+        bets.splice(i, 1);
+        break;
+      }
+    }
+    showError('');
+    renderBets();
+  }
+
+  /* ---------- Historial ---------- */
+
+  function renderHistory() {
+    historyEl.innerHTML = '';
+    historyCount.textContent = history.length + ' de 10';
+    if (!history.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted small own-history-empty';
+      empty.textContent = 'Todavía no giraste en esta sesión.';
+      historyEl.appendChild(empty);
+      return;
+    }
+    history.forEach(function (h) {
+      var li = document.createElement('li');
+      li.className = 'own-history-item' + (h.totalWinCents > 0 ? ' is-win' : '');
+      var top = document.createElement('span');
+      top.className = 'crash-history-top';
+      var ball = document.createElement('span');
+      ball.className = 'rlt-history-ball is-' + h.color;
+      ball.textContent = String(h.number);
+      var amount = document.createElement('span');
+      amount.className = 'crash-history-amount ' + (h.totalWinCents > 0 ? 'pos' : 'neg');
+      amount.textContent = h.totalWinCents > 0 ? '+' + money(h.totalWinCents - h.totalBetCents) : '−' + money(h.totalBetCents);
+      top.appendChild(ball);
+      top.appendChild(amount);
+      var detail = document.createElement('span');
+      detail.className = 'own-history-detail';
+      var d = h.at ? new Date(h.at) : new Date();
+      var time = isNaN(d.getTime()) ? '' : d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      detail.textContent = 'Salió ' + h.number + ' · apostó ' + money(h.totalBetCents) + ' · premio ' + money(h.totalWinCents) + ' · ' + time;
+      li.appendChild(top);
+      li.appendChild(detail);
+      historyEl.appendChild(li);
+    });
+  }
+
+  async function loadHistory() {
+    try {
+      var res = await fetch('/api/ruleta/history', { headers: { 'Accept': 'application/json' } });
+      if (!res.ok) return;
+      var payload = await res.json();
+      if (payload && Array.isArray(payload.spins)) {
+        history = payload.spins.slice(0, 10);
+        renderHistory();
+      }
+    } catch (e) { /* historial solo informativo */ }
+  }
+
+  /* ---------- Giro ---------- */
+
+  function setSpinning(on) {
+    spinning = on;
+    if (board) board.classList.toggle('is-locked', on);
+    if (spinBtn) {
+      spinBtn.disabled = on;
+      spinBtn.textContent = on ? 'GIRANDO…' : 'GIRAR';
+      if (on) spinBtn.setAttribute('aria-busy', 'true');
+      else spinBtn.removeAttribute('aria-busy');
+    }
+    for (var i = 0; i < chipEls.length; i++) chipEls[i].disabled = on;
+    renderBets();
+  }
+
+  function showResult(payload) {
+    var colorLabel = payload.color === 'red' ? 'Rojo' : payload.color === 'black' ? 'Negro' : 'Verde';
+    resultBall.textContent = String(payload.number);
+    resultBall.dataset.color = payload.color;
+    if (payload.totalWinCents > 0) {
+      resultEl.classList.add('is-win');
+      resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · ganaste ' + money(payload.totalWinCents) + '.';
+    } else {
+      resultEl.classList.remove('is-win');
+      resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · sin premio.';
+    }
+    lastWinEl.textContent = money(payload.totalWinCents);
+  }
+
+  async function spin() {
+    if (spinning) return;
+    showError('');
+    if (!bets.length) {
+      showError('Poné al menos una ficha en la mesa antes de girar.');
+      return;
+    }
+    setSpinning(true);
+    var httpOk = false;
+    var payload = null;
+    try {
+      var res = await fetch('/api/ruleta/spin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bets: bets })
+      });
+      httpOk = res.ok;
+      try { payload = await res.json(); } catch (e) { payload = null; }
+    } catch (e) {
+      payload = { error: { code: 'NETWORK', message: 'No se pudo conectar con el servidor. Probá de nuevo.' } };
+    }
+
+    if (!httpOk || !payload || payload.error || typeof payload.number !== 'number') {
+      var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el giro.' };
+      var msg = err.code === 'INSUFFICIENT_FUNDS'
+        ? 'Saldo insuficiente para esta apuesta.'
+        : (err.message || 'No se pudo completar el giro.');
+      setSpinning(false);
+      showError(msg);
+      if (payload && typeof payload.balanceCents === 'number') setBalance(payload.balanceCents);
+      return;
+    }
+
+    // La plata ya se movió en el server. Solo animamos la rueda hacia el
+    // número que el servidor sorteó (el cliente no decide nada).
+    resultEl.classList.remove('is-win');
+    resultEl.textContent = 'Girando…';
+    animateWheel(payload.number);
+    await delay(SPIN_MS);
+
+    setSpinning(false);
+    setBalance(payload.balanceCents);
+    showResult(payload);
+    history.unshift({
+      number: payload.number,
+      color: payload.color,
+      totalBetCents: payload.betCents,
+      totalWinCents: payload.totalWinCents,
+      at: new Date().toISOString()
+    });
+    if (history.length > 10) history.length = 10;
+    renderHistory();
+    bets = [];
+    renderBets();
+  }
+
+  /* ---------- Eventos ---------- */
+
+  if (board) {
+    board.addEventListener('click', function (ev) {
+      var cell = ev.target && ev.target.closest ? ev.target.closest('[data-bet-type]') : null;
+      if (cell) addBetFromCell(cell);
+    });
+    board.addEventListener('contextmenu', function (ev) {
+      var cell = ev.target && ev.target.closest ? ev.target.closest('[data-bet-type]') : null;
+      if (!cell) return;
+      ev.preventDefault();
+      removeBetFromCell(cell);
+    });
+  }
+
+  for (var c = 0; c < chipEls.length; c++) {
+    chipEls[c].addEventListener('click', function (ev) {
+      if (spinning) return;
+      var btn = ev.currentTarget;
+      chipCents = Number(btn.dataset.cents);
+      for (var j = 0; j < chipEls.length; j++) chipEls[j].classList.toggle('is-active', chipEls[j] === btn);
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener('click', function () {
+      if (spinning) return;
+      bets = [];
+      showError('');
+      renderBets();
+    });
+  }
+
+  if (form) {
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      spin();
+    });
+  }
+
+  buildWheel();
+  renderBets();
+  renderHistory();
+  loadHistory();
+})();
+</script>`;
+  return layout({ title: RULETA_GAME_NAME, user, body, active: 'ruleta' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Billetera                                                          */
+/* ------------------------------------------------------------------ */
+
+const TX_LABELS = {
+  opening_balance: 'Apertura',
+  deposit: 'Depósito',
+  withdrawal: 'Retiro',
+  bet: 'Apuesta',
+  win: 'Premio',
+  rollback: 'Reversión',
+  adjustment: 'Ajuste',
+};
+
+const TX_ICONS = {
+  opening_balance: 'gift',
+  deposit: 'plus',
+  withdrawal: 'minus',
+  bet: 'game',
+  win: 'trophy',
+  rollback: 'refresh',
+  adjustment: 'sliders',
+};
+
+const KIND_HINTS = {
+  opening_balance: 'Saldo que ya tenías al migrar la base al ledger.',
+  deposit: 'Fichas que entran desde la casa.',
+  withdrawal: 'Fichas que vuelven a la casa.',
+  bet: 'Apuesta debitada por el proveedor de juegos.',
+  win: 'Premio acreditado por el proveedor de juegos.',
+  rollback: 'Apuesta anulada: la plata vuelve al jugador.',
+  adjustment: 'Ajuste manual de un administrador.',
+};
+
+// Parseo exacto de "100" o "25.50" a centavos, sin pasar por floats.
+function parseMoneyToCents(raw) {
+  const s = String(raw ?? '').trim().replace(',', '.');
+  const m = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(s);
+  if (!m) return null;
+  const whole = Number(m[1]);
+  const frac = (m[2] || '').padEnd(2, '0');
+  return whole * 100 + Number(frac);
+}
+
+// Igual que parseMoneyToCents pero acepta signo (+/-) para ajustes manuales.
+function parseSignedMoneyToCents(raw) {
+  const s = String(raw ?? '').trim().replace(',', '.');
+  const m = /^([+-]?)(\d{1,9})(?:\.(\d{1,2}))?$/.exec(s);
+  if (!m) return null;
+  const whole = Number(m[2]);
+  const frac = (m[3] || '').padEnd(2, '0');
+  const cents = whole * 100 + Number(frac);
+  return m[1] === '-' ? -cents : cents;
+}
+
+function flashBox({ ok = '', err = '' } = {}) {
+  if (err) {
+    return `<div class="alert alert-error" role="alert">${icon('alert')}<span>${escapeHtml(err)}</span></div>`;
+  }
+  if (ok) {
+    return `<div class="alert alert-ok" role="status">${icon('check')}<span>${escapeHtml(ok)}</span></div>`;
+  }
+  return '';
+}
+
+const signedMoney = (cents) => `${cents >= 0 ? '+' : '−'}${money(Math.abs(cents))}`;
+
+function pageWallet({ user, balances, history, totals, adminLog, flash }) {
+  const rows = history
+    .map(
+      (h) => `
+        <tr>
+          <td class="small nowrap">${escapeHtml(fmtDate(h.createdAt))}</td>
+          <td><span class="tag tag-${escapeHtml(h.kind)}">${escapeHtml(TX_LABELS[h.kind] || h.kind)}</span>
+              <div class="muted small tag-hint">${escapeHtml(KIND_HINTS[h.kind] || '')}</div></td>
+          <td class="num ${h.deltaCents >= 0 ? 'pos' : 'neg'}">${signedMoney(h.deltaCents)}</td>
+          <td class="num">${money(h.balanceAfterCents)}</td>
+          <td><span class="ref mono small" title="${escapeHtml(h.ref)}">${escapeHtml(h.ref)}</span></td>
+        </tr>`,
+    )
+    .join('');
+
+  const logRows = adminLog
+    .map(
+      (a) => `<tr>
+            <td class="small nowrap">${escapeHtml(fmtDate(a.created_at))}</td>
+            <td><span class="tag tag-admin">${escapeHtml(a.action)}</span></td>
+            <td class="num">${a.amount_cents == null ? '—' : money(a.amount_cents)}</td>
+            <td class="small">${escapeHtml(a.admin_email || '—')}</td>
+            <td class="muted small">${escapeHtml(a.reason || '—')}</td>
+          </tr>`,
+    )
+    .join('');
+
+  const body = `
+  <section class="page-head wallet-head">
+    <div class="page-head-copy">
+      <p class="eyebrow">${icon('wallet')} Billetera</p>
+      <h1 class="money-hero num">${money(balances.totalCents)}</h1>
+      <p class="muted">Saldo ficticio de la demo. Toda la plata vive en un ledger de doble entrada.</p>
+    </div>
+    <div class="balance-cards">
+      <div class="balance-card">
+        <span class="balance-card-label">${icon('wallet')} Saldo real</span>
+        <strong class="num">${money(balances.realCents)}</strong>
+        <span class="balance-card-hint">Disponible para jugar en Frutas 3x3, Crash y Ruleta</span>
+      </div>
+      <div class="balance-card balance-card-bonus">
+        <span class="balance-card-label">${icon('gift')} Saldo bono</span>
+        <strong class="num">${money(balances.bonusCents)}</strong>
+        <span class="balance-card-hint">Fichas de bienvenida de la demo</span>
+      </div>
+    </div>
+  </section>
+
+  ${flashBox(flash)}
+
+  <div class="alert alert-info" role="note">
+    ${icon('lock')}
+    <span><strong>Billetera en modo solo lectura.</strong> Las cargas y retiros los gestiona un administrador.</span>
+  </div>
+
+  <section class="stat-grid wallet-stats">
+    <div class="stat-card"><span class="stat-ico">${icon('plus')}</span><span class="stat-label">Total depositado</span><strong class="stat-value num">${money(totals.depositedCents)}</strong></div>
+    <div class="stat-card"><span class="stat-ico">${icon('game')}</span><span class="stat-label">Total apostado</span><strong class="stat-value num">${money(totals.wageredCents)}</strong></div>
+    <div class="stat-card"><span class="stat-ico stat-ico-green">${icon('trophy')}</span><span class="stat-label">Total ganado</span><strong class="stat-value num pos">${money(totals.wonCents)}</strong></div>
+    <div class="stat-card"><span class="stat-ico">${icon('minus')}</span><span class="stat-label">Total retirado</span><strong class="stat-value num">${money(totals.withdrawnCents)}</strong></div>
+  </section>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Historial del ledger</h2>
+      <span class="muted small">${history.length} movimiento(s) · el saldo de cada fila se recalcula desde el asiento</span>
+    </div>
+    ${
+      history.length
+        ? `<div class="table-scroll">
+      <table class="table">
+        <thead>
+          <tr><th>Fecha</th><th>Tipo</th><th class="num">Monto</th><th class="num">Saldo después</th><th>Ref</th></tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`
+        : `<div class="empty-state">${icon('clock')}<strong>Todavía no hay movimientos en el ledger.</strong><p>Cuando juegues en Frutas 3x3 o un administrador mueva fichas, cada asiento va a aparecer acá.</p></div>`
+    }
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Registro de admin</h2>
+      <span class="muted small">tabla <code>admin_actions</code></span>
+    </div>
+    ${
+      adminLog.length
+        ? `<div class="table-scroll">
+      <table class="table">
+        <thead><tr><th>Fecha</th><th>Acción</th><th class="num">Monto</th><th>Admin</th><th>Motivo</th></tr></thead>
+        <tbody>${logRows}</tbody>
+      </table>
+    </div>`
+        : `<div class="empty-state">${icon('shield')}<strong>Sin acciones de admin.</strong><p>No hay cargas, retiros ni ajustes registrados para esta cuenta.</p></div>`
+    }
+  </div>`;
+  return layout({ title: 'Billetera', user, body, active: 'wallet' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Auditoría                                                          */
+/* ------------------------------------------------------------------ */
+
+function pageAudit({ report, flash, verified, user }) {
+  const invariantOk = report.balanced;
+  const usersRows = report.users.length
+    ? report.users
+        .map(
+          (u) => `<tr>
+            <td class="muted">${u.id}</td>
+            <td>${escapeHtml(u.email)}</td>
+            <td class="num">${money(u.cacheReal)}</td>
+            <td class="num">${money(u.cacheBonus)}</td>
+            <td class="num">${money(u.ledgerReal)}</td>
+            <td class="num">${money(u.ledgerBonus)}</td>
+            <td class="center">${
+              u.ok
+                ? `<span class="check-pill is-ok" title="Igual" aria-label="Igual">${icon('check')}</span>`
+                : `<span class="check-pill is-bad" title="Diferencia" aria-label="Diferencia">${icon('x')}</span>`
+            }</td>
+          </tr>`,
+        )
+        .join('')
+    : `<tr><td colspan="7" class="muted center">Sin usuarios.</td></tr>`;
+
+  const entryRows = report.entries.length
+    ? report.entries
+        .map((e) => {
+          const lines = e.lines
+            .map(
+              (l) => `<div class="line-row">
+                <span class="mono">${escapeHtml(l.accountId)}</span>
+                <span class="tag tag-${l.direction}">${l.direction === 'debit' ? 'DÉBITO' : 'CRÉDITO'}</span>
+                <span class="num">${money(l.amountCents)}</span>
+              </div>`,
+            )
+            .join('');
+          return `<tr>
+            <td class="muted">${e.id}</td>
+            <td class="small nowrap">${escapeHtml(fmtDate(e.created_at))}</td>
+            <td><span class="tag tag-${escapeHtml(e.kind)}">${escapeHtml(TX_LABELS[e.kind] || e.kind)}</span></td>
+            <td><span class="ref mono small" title="${escapeHtml(e.ref)}">${escapeHtml(e.ref)}</span></td>
+            <td class="lines">${lines}</td>
+          </tr>`;
+        })
+        .join('')
+    : `<tr><td colspan="5" class="muted center">El ledger está vacío.</td></tr>`;
+
+  const betRows = Object.entries(report.betCounts)
+    .map(
+      ([status, n]) =>
+        `<div class="stat-card"><span class="stat-ico">${icon('game')}</span><span class="stat-label">${escapeHtml(status)}</span><strong class="stat-value num">${n}</strong></div>`,
+    )
+    .join('');
+
+  const corrupt = !report.balanced || !report.usersOk || report.unbalancedGroups.length > 0;
+
+  const body = `
+  <section class="page-head">
+    <div class="page-head-copy">
+      <p class="eyebrow">${icon('shield')} Auditoría</p>
+      <h1>${invariantOk && report.usersOk ? 'Todo cuadra' : 'Hay diferencias'}</h1>
+      <p class="muted">La invariante: la suma de los saldos de <strong>todas</strong> las cuentas tiene que dar 0,00.</p>
+    </div>
+    <form method="post" action="/audit/verify" class="inline-form">
+      <button class="btn btn-primary" type="submit">${icon('refresh')} Verificar integridad</button>
+    </form>
+  </section>
+
+  ${adminNav('audit')}
+
+  ${flashBox(flash)}
+
+  ${
+    verified
+      ? `<div class="alert ${corrupt ? 'alert-error' : 'alert-ok'}" role="status">
+          ${icon(corrupt ? 'alert' : 'check')}
+          <span>${corrupt ? 'La verificación encontró diferencias.' : 'Verificación OK: asientos balanceados, saldos reconstruidos y suma global en 0.'}</span>
+         </div>`
+      : ''
+  }
+
+  <div class="audit-grid">
+    <div class="card invariant-card ${invariantOk ? 'is-ok' : 'is-bad'}">
+      <span class="eyebrow">${icon('shield')} Invariante global</span>
+      <strong class="invariant-value num">${money(report.globalSumCents)}</strong>
+      <span class="invariant-status">${icon(invariantOk ? 'check' : 'x')} ${invariantOk ? 'cuadra' : 'no cuadra'}</span>
+      <span class="muted small">SUM(saldo de todas las cuentas) · ${invariantOk ? 'cuadra' : 'no cuadra'}</span>
+      <span class="muted small">${report.entryCount} asientos · ${report.lines} líneas · ${report.users.length} usuarios</span>
+    </div>
+    <div class="card invariant-mini">
+      <span class="eyebrow">Asientos desbalanceados</span>
+      <strong class="invariant-value ${report.unbalancedGroups.length ? 'neg' : 'pos'}">${report.unbalancedGroups.length}</strong>
+      <span class="muted small">grupos con débitos ≠ créditos (tiene que ser 0)</span>
+    </div>
+    <div class="card invariant-mini">
+      <span class="eyebrow">Caché vs ledger</span>
+      <strong class="invariant-value ${report.usersOk ? 'pos' : 'neg'}">${report.usersOk ? 'OK' : 'DIFERENCIAS'}</strong>
+      <span class="muted small">todos los usuarios comparados uno por uno</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Apuestas por estado</h2>
+      <span class="muted small">tabla <code>bets</code></span>
+    </div>
+    <div class="stat-grid stat-grid-4">
+      ${betRows || `<div class="stat-card"><span class="stat-ico">${icon('game')}</span><span class="stat-label">sin apuestas</span><strong class="stat-value num">0</strong></div>`}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Saldo caché vs reconstruido</h2>
+      <span class="muted small">el caché (<code>wallets</code>) tiene que coincidir con <code>ledger_lines</code></span>
+    </div>
+    <div class="table-scroll">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>#</th><th>Email</th>
+            <th class="num">Caché real</th><th class="num">Caché bono</th>
+            <th class="num">Ledger real</th><th class="num">Ledger bono</th>
+            <th class="center">¿Igual?</th>
+          </tr>
+        </thead>
+        <tbody>${usersRows}</tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Últimas 30 entradas del ledger</h2>
+      <span class="muted small">cada asiento con sus líneas de débito y crédito</span>
+    </div>
+    <div class="table-scroll">
+      <table class="table">
+        <thead><tr><th>#</th><th>Fecha</th><th>Tipo</th><th>Ref</th><th>Líneas</th></tr></thead>
+        <tbody>${entryRows}</tbody>
+      </table>
+    </div>
+  </div>`;
+  return layout({ title: 'Auditoría', user, body, active: 'audit' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Errores                                                            */
+/* ------------------------------------------------------------------ */
+
+function pageForbidden(user) {
+  return layout({
+    title: 'Sin permiso',
+    user,
+    body: `
+    <section class="error-page">
+      <span class="error-ico">${icon('lock')}</span>
+      <p class="eyebrow">Error 403</p>
+      <h1>No tenés permiso</h1>
+      <p class="muted">Esta sección es solo para administradores. Si creés que es un error, contactá a soporte.</p>
+      <a class="btn btn-primary btn-block" href="/">${icon('home')} Volver al lobby</a>
+    </section>`,
+  });
+}
+
+function pageNotFound() {
+  return layout({
+    title: 'No encontrado',
+    bare: true,
+    body: `<section class="error-page">
+      <span class="error-ico">${icon('search')}</span>
+      <p class="eyebrow">Error 404</p>
+      <h1>404</h1>
+      <p class="muted">Esa página no existe.</p>
+      <a class="btn btn-primary" href="/">${icon('home')} Volver</a>
+    </section>`,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Backoffice: dashboard, ficha de jugador y reportes                 */
+/* ------------------------------------------------------------------ */
+
+function kpiCard(label, value, { valueCls = '', ico = 'chart', cardCls = '', hint = '' } = {}) {
+  return `<div class="kpi-card${cardCls ? ` ${cardCls}` : ''}">
+      <span class="kpi-ico">${icon(ico)}</span>
+      <span class="kpi-label">${label}</span>
+      <strong class="kpi-value num${valueCls ? ` ${valueCls}` : ''}">${value}</strong>
+      ${hint ? `<span class="kpi-hint">${hint}</span>` : ''}
+    </div>`;
+}
+
+function pageAdminDashboard({ user, players, kpis, flash }) {
+  const rows = players.length
+    ? players
+        .map((p) => {
+          const ggr = Number(p.wagered_cents) - Number(p.won_cents);
+          const frozen = Number(p.frozen) === 1;
+          const initial = String(p.email || '?').trim().charAt(0).toUpperCase();
+          return `<tr data-search="${escapeHtml(`${p.id} ${p.email}`.toLowerCase())}" data-id="${p.id}">
+            <td class="muted">${p.id}</td>
+            <td><span class="player-cell"><span class="avatar avatar-sm" aria-hidden="true">${escapeHtml(initial)}</span><span>${escapeHtml(p.email)}</span></span></td>
+            <td><span class="tag tag-role">${escapeHtml(p.role)}</span></td>
+            <td><span class="tag ${frozen ? 'tag-debit' : 'tag-credit'}">${frozen ? 'congelado' : 'activo'}</span></td>
+            <td class="num">${money(p.real_cents)}</td>
+            <td class="num">${money(p.bonus_cents)}</td>
+            <td class="num">${money(p.wagered_cents)}</td>
+            <td class="num ${ggr >= 0 ? 'pos' : 'neg'}">${money(ggr)}</td>
+            <td class="center"><a class="btn btn-ghost btn-sm" href="/admin/user/${p.id}">${icon('eye')} Ver</a></td>
+          </tr>`;
+        })
+        .join('')
+    : `<tr data-empty="1"><td colspan="9" class="muted center">Sin usuarios.</td></tr>`;
+
+  const body = `
+  <section class="page-head">
+    <div class="page-head-copy">
+      <p class="eyebrow">${icon('admin')} Backoffice</p>
+      <h1>Dashboard de operador</h1>
+      <p class="muted">Vista general de jugadores, saldos y resultados. Todo se calcula desde el ledger.</p>
+    </div>
+    <div class="page-actions">
+      <a class="btn btn-ghost" href="/admin/reports">${icon('chart')} Reportes</a>
+      <a class="btn btn-ghost" href="/audit">${icon('shield')} Auditoría</a>
+    </div>
+  </section>
+
+  ${adminNav('dash')}
+
+  ${flashBox(flash)}
+
+  <section class="kpi-grid" aria-label="Indicadores clave">
+    ${kpiCard('Jugadores totales', kpis.playersTotal, { ico: 'users', cardCls: 'kpi-featured' })}
+    ${kpiCard('Jugadores congelados', kpis.frozenTotal, { ico: 'freeze', valueCls: kpis.frozenTotal > 0 ? 'neg' : '' })}
+    ${kpiCard('Saldo real total', money(kpis.realTotalCents), { ico: 'wallet' })}
+    ${kpiCard('Saldo bono total', money(kpis.bonusTotalCents), { ico: 'gift' })}
+    ${kpiCard('Total depositado', money(kpis.depositedCents), { ico: 'plus' })}
+    ${kpiCard('Total retirado', money(kpis.withdrawnCents), { ico: 'minus' })}
+    ${kpiCard('Total apostado', money(kpis.wageredCents), { ico: 'game' })}
+    ${kpiCard('Total ganado', money(kpis.wonCents), { ico: 'trophy' })}
+    ${kpiCard('GGR', money(kpis.ggrCents), { ico: 'chart', valueCls: kpis.ggrCents >= 0 ? 'pos' : 'neg', cardCls: 'kpi-featured kpi-featured-green', hint: 'Apuestas − premios' })}
+    ${kpiCard('Margen %', `${pctFmt.format(kpis.marginPct)} %`, { ico: 'percent', hint: 'GGR ÷ apuestas × 100' })}
+  </section>
+
+  <div class="card" id="jugadores">
+    <div class="section-head tight">
+      <h2>Jugadores</h2>
+      <span class="muted small">tabla <code>users</code> + saldos del ledger</span>
+    </div>
+    <div class="catalog-toolbar">
+      <label class="search">
+        ${icon('search')}
+        <input id="player-search" type="search" placeholder="Buscar por email o id…" autocomplete="off" aria-label="Buscar jugador" />
+      </label>
+      <span class="muted small" id="player-count">${players.length} cuenta(s)</span>
+    </div>
+    <div class="table-scroll">
+      <table class="table" id="players-table">
+        <thead>
+          <tr>
+            <th>#</th><th>Email</th><th>Rol</th><th>Estado</th>
+            <th class="num">Saldo real</th><th class="num">Bono</th>
+            <th class="num">Apostado</th><th class="num">GGR</th><th class="center">Detalle</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows}
+          <tr id="players-empty" hidden><td colspan="9" class="muted center">No hay jugadores que coincidan con la búsqueda.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var input = document.getElementById('player-search');
+  var table = document.getElementById('players-table');
+  if (!input || !table) return;
+  var rows = Array.prototype.slice.call(table.querySelectorAll('tbody tr[data-search]'));
+  var empty = document.getElementById('players-empty');
+  var count = document.getElementById('player-count');
+  function apply() {
+    var q = (input.value || '').trim().toLowerCase();
+    var shown = 0;
+    rows.forEach(function (r) {
+      var ok = !q || r.dataset.search.indexOf(q) !== -1;
+      r.hidden = !ok;
+      if (ok) shown++;
+    });
+    if (empty) {
+      empty.hidden = shown > 0;
+      var firstEmpty = empty.parentNode.querySelector('tr[data-empty]');
+      if (firstEmpty) firstEmpty.hidden = true;
+    }
+    if (count) count.textContent = shown + ' de ' + rows.length + ' cuenta(s)';
+  }
+  input.addEventListener('input', apply);
+  apply();
+})();
+</script>`;
+  return layout({ title: 'Admin', user, body, active: 'admin' });
+}
+
+function pageAdminUser({ user, target, balances, history, adminLog, totals, flash }) {
+  const frozen = Number(target.frozen) === 1;
+  const historyRows = history
+    .map(
+      (h) => `
+        <tr>
+          <td class="small nowrap">${escapeHtml(fmtDate(h.createdAt))}</td>
+          <td><span class="tag tag-${escapeHtml(h.kind)}">${escapeHtml(TX_LABELS[h.kind] || h.kind)}</span></td>
+          <td class="num ${h.deltaCents >= 0 ? 'pos' : 'neg'}">${signedMoney(h.deltaCents)}</td>
+          <td class="num">${money(h.balanceAfterCents)}</td>
+          <td><span class="ref mono small" title="${escapeHtml(h.ref)}">${escapeHtml(h.ref)}</span></td>
+        </tr>`,
+    )
+    .join('');
+
+  const adminRows = adminLog
+    .map(
+      (a) => `<tr>
+            <td class="small nowrap">${escapeHtml(fmtDate(a.created_at))}</td>
+            <td>${escapeHtml(a.admin_email || '—')}</td>
+            <td><span class="tag tag-admin">${escapeHtml(a.action)}</span></td>
+            <td class="num">${a.amount_cents == null ? '—' : money(a.amount_cents)}</td>
+            <td class="muted small">${escapeHtml(a.reason || '—')}</td>
+          </tr>`,
+    )
+    .join('');
+
+  const actionUrl = (suffix) => `/admin/user/${target.id}/${suffix}`;
+  const ggr = totals.wageredCents - totals.wonCents;
+  const initial = String(target.email || '?').trim().charAt(0).toUpperCase();
+
+  const body = `
+  <section class="page-head player-head">
+    <div class="page-head-copy">
+      <a class="btn btn-ghost btn-sm back-link" href="/admin">${icon('arrow-left')} Volver al dashboard</a>
+      <p class="eyebrow">${icon('user')} Admin · Ficha del jugador</p>
+      <h1 class="player-title"><span class="avatar avatar-lg" aria-hidden="true">${escapeHtml(initial)}</span><span>#${target.id} · ${escapeHtml(target.email)}</span></h1>
+      <p class="player-meta">
+        <span class="tag tag-role">Rol: ${escapeHtml(target.role)}</span>
+        <span class="tag ${frozen ? 'tag-debit' : 'tag-credit'}">Estado: ${frozen ? 'congelado' : 'activo'}</span>
+        <span class="muted small">Alta: ${escapeHtml(fmtDate(target.created_at))}</span>
+      </p>
+    </div>
+  </section>
+
+  ${adminNav('players')}
+
+  ${flashBox(flash)}
+
+  <section class="kpi-grid kpi-grid-6">
+    ${kpiCard('Saldo real', money(balances.realCents), { ico: 'wallet' })}
+    ${kpiCard('Saldo bono', money(balances.bonusCents), { ico: 'gift' })}
+    ${kpiCard('Total', money(balances.totalCents), { ico: 'chart', cardCls: 'kpi-featured' })}
+    ${kpiCard('Apostado', money(totals.wageredCents), { ico: 'game' })}
+    ${kpiCard('Ganado', money(totals.wonCents), { ico: 'trophy', valueCls: 'pos' })}
+    ${kpiCard('GGR', money(ggr), { ico: 'percent', valueCls: ggr >= 0 ? 'pos' : 'neg' })}
+  </section>
+
+  <div class="wallet-forms">
+    <form method="post" action="${actionUrl('deposit')}" class="card form action-card">
+      <div class="section-head tight"><h2>${icon('plus')} Cargar fichas</h2><span class="muted small">deposit</span></div>
+      <label class="field"><span class="field-label">Monto en USD</span>
+        <input name="amount" inputmode="decimal" placeholder="100 o 25.50" required />
+      </label>
+      <label class="field"><span class="field-label">Acreditar en</span>
+        <select name="target">
+          <option value="real">Saldo real</option>
+          <option value="bonus">Saldo bono</option>
+        </select>
+      </label>
+      <label class="field"><span class="field-label">Motivo (obligatorio)</span>
+        <input name="reason" minlength="3" maxlength="200" placeholder="Carga desde backoffice" required />
+      </label>
+      <button class="btn btn-primary btn-block" type="submit">Cargar fichas</button>
+    </form>
+
+    <form method="post" action="${actionUrl('withdraw')}" class="card form action-card">
+      <div class="section-head tight"><h2>${icon('minus')} Retirar fichas</h2><span class="muted small">saldo real</span></div>
+      <label class="field"><span class="field-label">Monto en USD</span>
+        <input name="amount" inputmode="decimal" placeholder="50 o 10.25" required />
+      </label>
+      <label class="field"><span class="field-label">Motivo (obligatorio)</span>
+        <input name="reason" minlength="3" maxlength="200" placeholder="Retiro desde backoffice" required />
+      </label>
+      <p class="fineprint">Sale únicamente del saldo real. Si no alcanza, se rechaza sin escribir nada.</p>
+      <button class="btn btn-ghost btn-block" type="submit">Retirar fichas</button>
+    </form>
+
+    <form method="post" action="${actionUrl('adjust')}" class="card form action-card">
+      <div class="section-head tight"><h2>${icon('sliders')} Ajuste manual</h2><span class="muted small">adjustment</span></div>
+      <label class="field"><span class="field-label">Monto con signo en USD</span>
+        <input name="amount" inputmode="decimal" placeholder="100 o -25.50" required />
+      </label>
+      <label class="field"><span class="field-label">Aplicar sobre</span>
+        <select name="target">
+          <option value="real">Saldo real</option>
+          <option value="bonus">Saldo bono</option>
+        </select>
+      </label>
+      <label class="field"><span class="field-label">Motivo (obligatorio)</span>
+        <input name="reason" minlength="3" maxlength="200" placeholder="Corrección manual" required />
+      </label>
+      <p class="fineprint">Positivo acredita, negativo debita. El saldo nunca puede quedar negativo.</p>
+      <button class="btn btn-ghost btn-block" type="submit">Aplicar ajuste</button>
+    </form>
+
+    <form method="post" action="${actionUrl(frozen ? 'unfreeze' : 'freeze')}" class="card form action-card${frozen ? ' action-card-warn' : ''}">
+      <div class="section-head tight"><h2>${icon('freeze')} ${frozen ? 'Descongelar cuenta' : 'Congelar cuenta'}</h2><span class="muted small">${frozen ? 'frozen = 0' : 'frozen = 1'}</span></div>
+      <p class="fineprint">${frozen
+        ? 'Al descongelar, el jugador vuelve a poder iniciar sesión y apostar por el wallet API.'
+        : 'Al congelar, el jugador no puede iniciar sesión y el wallet API rechaza sus apuestas con ACCOUNT_FROZEN.'}</p>
+      <label class="field"><span class="field-label">Motivo (obligatorio)</span>
+        <input name="reason" minlength="3" maxlength="200" placeholder="${frozen ? 'Reactivación de cuenta' : 'Sospecha de fraude'}" required />
+      </label>
+      <button class="btn ${frozen ? 'btn-primary' : 'btn-danger'} btn-block" type="submit">${frozen ? 'Descongelar cuenta' : 'Congelar cuenta'}</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Historial del ledger</h2>
+      <span class="muted small">${history.length} movimiento(s)</span>
+    </div>
+    ${
+      history.length
+        ? `<div class="table-scroll">
+      <table class="table">
+        <thead>
+          <tr><th>Fecha</th><th>Tipo</th><th class="num">Monto</th><th class="num">Saldo después</th><th>Ref</th></tr>
+        </thead>
+        <tbody>${historyRows}</tbody>
+      </table>
+    </div>`
+        : `<div class="empty-state">${icon('clock')}<strong>Todavía no hay movimientos en el ledger.</strong><p>Los giros y las acciones de admin de esta cuenta van a aparecer acá.</p></div>`
+    }
+  </div>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Últimas acciones de admin</h2>
+      <span class="muted small">tabla <code>admin_actions</code></span>
+    </div>
+    ${
+      adminLog.length
+        ? `<div class="table-scroll">
+      <table class="table">
+        <thead><tr><th>Fecha</th><th>Admin</th><th>Acción</th><th class="num">Monto</th><th>Motivo</th></tr></thead>
+        <tbody>${adminRows}</tbody>
+      </table>
+    </div>`
+        : `<div class="empty-state">${icon('shield')}<strong>Sin acciones de admin para este usuario.</strong><p>Cuando cargues, retires, ajustes o congeles la cuenta, queda registrado acá.</p></div>`
+    }
+  </div>`;
+  return layout({ title: `Admin · ${target.email}`, user, body, active: 'user' });
+}
+
+function pageAdminReports({ user, rows }) {
+  const tableRows = rows.length
+    ? rows
+        .map(
+          (r) => `<tr>
+        <td class="small nowrap">${escapeHtml(r.date)}</td>
+        <td class="num">${money(r.betsCents)}</td>
+        <td class="num">${money(r.winsCents)}</td>
+        <td class="num ${r.ggrCents >= 0 ? 'pos' : 'neg'}">${money(r.ggrCents)}</td>
+        <td class="num">${money(r.depositsCents)}</td>
+        <td class="num">${money(r.withdrawalsCents)}</td>
+        <td class="num">${pctFmt.format(r.marginPct)} %</td>
+      </tr>`,
+        )
+        .join('')
+    : `<tr><td colspan="7" class="muted center">Todavía no hay datos para reportar.</td></tr>`;
+
+  const sums = rows.reduce(
+    (acc, r) => {
+      acc.bets += r.betsCents;
+      acc.wins += r.winsCents;
+      acc.ggr += r.ggrCents;
+      return acc;
+    },
+    { bets: 0, wins: 0, ggr: 0 },
+  );
+  const marginPct = sums.bets > 0 ? (sums.ggr / sums.bets) * 100 : 0;
+  const tableTotals = rows.length
+    ? `<tfoot>
+        <tr>
+          <td>Total 14 días</td>
+          <td class="num">${money(sums.bets)}</td>
+          <td class="num">${money(sums.wins)}</td>
+          <td class="num ${sums.ggr >= 0 ? 'pos' : 'neg'}">${money(sums.ggr)}</td>
+          <td class="num">—</td>
+          <td class="num">—</td>
+          <td class="num">${pctFmt.format(marginPct)} %</td>
+        </tr>
+      </tfoot>`
+    : '';
+
+  const body = `
+  <section class="page-head">
+    <div class="page-head-copy">
+      <p class="eyebrow">${icon('chart')} Admin · Reportes</p>
+      <h1>GGR por día</h1>
+      <p class="muted">Últimos 14 días (hora de Argentina).</p>
+    </div>
+    <div class="page-actions">
+      <a class="btn btn-primary" href="/admin/reports.csv">${icon('download')} Exportar CSV</a>
+      <a class="btn btn-ghost" href="/admin">${icon('arrow-left')} Volver al dashboard</a>
+    </div>
+  </section>
+
+  ${adminNav('reports')}
+
+  <section class="kpi-grid" aria-label="Resumen de los últimos 14 días">
+    ${kpiCard('GGR (14 días)', money(sums.ggr), { ico: 'chart', valueCls: sums.ggr >= 0 ? 'pos' : 'neg', cardCls: 'kpi-featured kpi-featured-green', hint: 'Apuestas − premios' })}
+    ${kpiCard('Apuestas', money(sums.bets), { ico: 'game', hint: 'Volumen apostado en el período' })}
+    ${kpiCard('Premios', money(sums.wins), { ico: 'trophy', hint: 'Pagado a los jugadores' })}
+    ${kpiCard('Margen %', `${pctFmt.format(marginPct)} %`, { ico: 'percent', hint: 'GGR ÷ apuestas × 100' })}
+  </section>
+
+  <div class="card">
+    <div class="section-head tight">
+      <h2>Últimos 14 días</h2>
+      <span class="muted small">ledger de doble entrada</span>
+    </div>
+    <div class="table-scroll">
+      <table class="table reports-table">
+        <thead>
+          <tr>
+            <th>Fecha</th><th class="num">Apuestas</th><th class="num">Premios</th>
+            <th class="num">GGR</th><th class="num">Depósitos</th><th class="num">Retiros</th>
+            <th class="num">Margen %</th>
+          </tr>
+        </thead>
+        <tbody>${tableRows}</tbody>
+        ${tableTotals}
+      </table>
+    </div>
+    <p class="fineprint">GGR = apuestas − premios. Margen % = GGR ÷ apuestas × 100 (0 % si no hubo apuestas).</p>
+  </div>`;
+  return layout({ title: 'Admin · Reportes', user, body, active: 'reports' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Acciones de datos                                                  */
+/* ------------------------------------------------------------------ */
+
+// Bono de alta: se acredita por el ledger, no escribiendo el saldo a mano.
+function grantSignupBonus(userId) {
+  ledger.deposit({
+    playerId: userId,
+    amountCents: START_BALANCE,
+    ref: `signup:user:${userId}`,
+    note: 'Bono de bienvenida',
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Wallet API (lo que llamaría el proveedor de juegos)                */
+/* ------------------------------------------------------------------ */
+
+const WALLET_ENDPOINTS = new Set(['/api/wallet/balance', '/api/wallet/bet', '/api/wallet/win', '/api/wallet/rollback']);
+const API_PLAYER_RE = /^\d+$/;
+
+function providerError(code, message, httpStatus = 200) {
+  return { httpStatus, payload: errorResponse(code, message) };
+}
+
+// No confiamos en el body: validamos tipos y rangos a mano.
+function readPlayerId(body) {
+  const raw = body?.player_id;
+  const asString = typeof raw === 'number' && Number.isSafeInteger(raw) ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  if (!API_PLAYER_RE.test(asString) || asString === '0') {
+    return { error: providerError('PLAYER_NOT_FOUND', `player_id inválido: ${JSON.stringify(raw)}`) };
+  }
+  return { playerId: Number(asString) };
+}
+
+function readAmount(body, field = 'amount') {
+  const raw = body?.[field];
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) {
+      return { error: providerError('INVALID_AMOUNT', `${field} tiene que ser un entero de centavos`) };
+    }
+    if (raw <= 0) return { error: providerError('INVALID_AMOUNT', `${field} tiene que ser mayor a 0`) };
+    return { amountCents: raw };
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!/^\d+$/.test(s)) {
+      return { error: providerError('INVALID_AMOUNT', `${field} tiene que ser un entero de centavos`) };
+    }
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      return { error: providerError('INVALID_AMOUNT', `${field} tiene que ser mayor a 0`) };
+    }
+    return { amountCents: n };
+  }
+  return { error: providerError('INVALID_AMOUNT', `falta ${field}`) };
+}
+
+function readTransactionId(body, field = 'transaction_id') {
+  const raw = body?.[field];
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 128) {
+    return { error: providerError('INVALID_AMOUNT', `${field} inválido`) };
+  }
+  return { transactionId: raw.trim() };
+}
+
+function fromWalletError(err) {
+  if (err instanceof WalletError) return providerError(err.code, err.message, err.httpStatus);
+  return providerError('INVALID_AMOUNT', 'No se pudo procesar la operación');
+}
+
+async function handleWalletApi(req, res, pathname) {
+  const { raw, text } = await readJsonBody(req);
+
+  // 1. Firma sobre el body crudo, comparada en tiempo constante.
+  if (!verifySignature(WALLET_SECRET, raw, req.headers['x-signature'])) {
+    return json(res, 401, errorResponse('INVALID_SIGNATURE', 'La firma HMAC del body no coincide'));
+  }
+
+  let body;
+  try {
+    body = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    return json(res, 200, errorResponse('INVALID_AMOUNT', 'El body no es JSON válido'));
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return json(res, 200, errorResponse('INVALID_AMOUNT', 'El body tiene que ser un objeto JSON'));
+  }
+
+  const player = readPlayerId(body);
+  if (player.error) return json(res, 200, player.error.payload);
+
+  try {
+    if (pathname === '/api/wallet/balance') {
+      const balances = ledger.userBalances(player.playerId);
+      return json(res, 200, okResponse(balances.totalCents));
+    }
+
+    const txid = readTransactionId(body);
+    if (txid.error) return json(res, 200, txid.error.payload);
+
+    if (pathname === '/api/wallet/bet') {
+      const amount = readAmount(body);
+      if (amount.error) return json(res, 200, amount.error.payload);
+      const result = ledger.bet({
+        transactionId: txid.transactionId,
+        playerId: player.playerId,
+        roundId: body.round_id ?? null,
+        game: body.game ?? null,
+        amountCents: amount.amountCents,
+      });
+      return json(res, 200, okResponse(result.balanceCents, result.transactionId));
+    }
+
+    if (pathname === '/api/wallet/win') {
+      const amount = readAmount(body);
+      if (amount.error) return json(res, 200, amount.error.payload);
+      const result = ledger.win({
+        transactionId: txid.transactionId,
+        playerId: player.playerId,
+        roundId: body.round_id ?? null,
+        game: body.game ?? null,
+        amountCents: amount.amountCents,
+      });
+      return json(res, 200, okResponse(result.balanceCents, result.transactionId));
+    }
+
+    if (pathname === '/api/wallet/rollback') {
+      const original = readTransactionId(body, 'original_transaction_id');
+      if (original.error) return json(res, 200, original.error.payload);
+      const result = ledger.rollback({
+        transactionId: txid.transactionId,
+        playerId: player.playerId,
+        originalTransactionId: original.transactionId,
+      });
+      return json(res, 200, okResponse(result.balanceCents, result.transactionId));
+    }
+  } catch (err) {
+    if (err instanceof WalletError) {
+      const mapped = fromWalletError(err);
+      return json(res, mapped.httpStatus, mapped.payload);
+    }
+    console.error('[wallet-api]', pathname, err);
+    return json(res, 200, errorResponse('INVALID_AMOUNT', 'Error interno procesando la transacción'));
+  }
+
+  return json(res, 200, errorResponse('INVALID_AMOUNT', 'Endpoint desconocido'));
+}
+
+/* ------------------------------------------------------------------ */
+/* Juego propio "Frutas 3x3": giro por HTTP + wallet API firmado      */
+/* ------------------------------------------------------------------ */
+
+class WalletCallError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'WalletCallError';
+    this.code = code;
+  }
+}
+
+// Helper reutilizable: llama por HTTP real al wallet API de este mismo server
+// (misma URL base y mismo WALLET_SECRET que usa el handler del wallet API) y
+// firma el body crudo con HMAC-SHA256 en X-Signature. Devuelve { transactionId,
+// balanceCents } o tira WalletCallError con el código del wallet (ej.
+// INSUFFICIENT_FUNDS). Cualquier HTTP != 200 o error en el body es excepción.
+async function signedWalletCall(pathname, payload) {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+  const signature = signBody(WALLET_SECRET, raw);
+  let res;
+  try {
+    res = await fetch(`${walletBaseUrl()}${pathname}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signature },
+      body: raw,
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    throw new WalletCallError('WALLET_UNREACHABLE', `No se pudo contactar al wallet API (${pathname}): ${err.message}`);
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch (err) {
+    throw new WalletCallError('WALLET_UNREACHABLE', `Se cortó la respuesta del wallet API (${pathname}): ${err.message}`);
+  }
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new WalletCallError('WALLET_BAD_RESPONSE', `El wallet API (${pathname}) devolvió algo que no es JSON (HTTP ${res.status})`);
+  }
+  if (res.status !== 200 || data?.error) {
+    throw new WalletCallError(
+      data?.error?.code || `HTTP_${res.status}`,
+      data?.error?.message || `El wallet API (${pathname}) respondió HTTP ${res.status}`,
+    );
+  }
+  const balanceCents = Number(data.balance);
+  if (!Number.isSafeInteger(balanceCents)) {
+    throw new WalletCallError('WALLET_BAD_RESPONSE', `El wallet API (${pathname}) no devolvió un saldo válido`);
+  }
+  return {
+    transactionId: data.transaction_id ?? payload.transaction_id,
+    balanceCents,
+  };
+}
+
+const randomHex = (bytes = 12) => crypto.randomBytes(bytes).toString('hex');
+
+function ownGameError(res, status, code, message, extra = {}) {
+  return json(res, status, { error: { code, message }, ...extra });
+}
+
+// Devuelve la apuesta si algo falló después del bet. Reintenta con el MISMO
+// transaction_id de rollback (idempotente del lado del wallet API). Lo usan
+// Frutas 3x3, Crash y Ruleta; cada juego pasa su propio prefijo de ref.
+async function rollbackBetWithRetry({ playerId, originalTransactionId, prefix = 'own-r' }) {
+  const rollbackId = `${prefix}-${randomHex()}`;
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await signedWalletCall('/api/wallet/rollback', {
+        transaction_id: rollbackId,
+        player_id: playerId,
+        original_transaction_id: originalTransactionId,
+      });
+    } catch (err) {
+      lastErr = err;
+      // Errores de negocio: reintentar no cambia nada.
+      if (err instanceof WalletCallError && !['WALLET_UNREACHABLE', 'WALLET_BAD_RESPONSE'].includes(err.code)) break;
+    }
+  }
+  throw lastErr;
+}
+
+async function rollbackOwnGameBet({ playerId, originalTransactionId }) {
+  return rollbackBetWithRetry({ playerId, originalTransactionId, prefix: 'own-r' });
+}
+
+async function abortOwnGameSpin(res, { user, betCents, transactionId, rollbackAfterBet, reason }) {
+  console.error(`[own-game] giro ${transactionId} abortado (${reason}); rollback del bet`);
+  try {
+    const rb = await rollbackOwnGameBet({ playerId: user.id, originalTransactionId: transactionId });
+    return json(res, 500, {
+      error: {
+        code: 'SPIN_ABORTED',
+        message: 'No se pudo acreditar el premio. Te devolvimos la apuesta.',
+      },
+      rolledBack: true,
+      balanceCents: rb.balanceCents,
+      betCents,
+      transactionId,
+    });
+  } catch (err) {
+    console.error(`[own-game] ROLLBACK FALLÓ para ${transactionId}:`, err);
+    return json(res, 500, {
+      error: {
+        code: 'ROLLBACK_FAILED',
+        message: 'No se pudo acreditar el premio ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+      },
+      rolledBack: false,
+      balanceCents: rollbackAfterBet,
+      betCents,
+      transactionId,
+    });
+  }
+}
+
+async function handleOwnGameSpin(req, res, user) {
+  if (!user) {
+    return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Frutas 3x3.');
+  }
+
+  let body;
+  try {
+    const { text } = await readJsonBody(req);
+    body = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    return ownGameError(res, 400, 'INVALID_BET', 'El body tiene que ser JSON válido con { betCents }.');
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return ownGameError(res, 400, 'INVALID_BET', 'El body tiene que ser un objeto JSON con { betCents }.');
+  }
+
+  const betCheck = validateBet(body.betCents);
+  if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
+  if (Number(user.frozen) === 1) {
+    return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+  }
+
+  const betCents = body.betCents;
+  const playerId = user.id;
+  const transactionId = `own-${randomHex()}`;
+  const roundId = transactionId;
+
+  // 1) Bet firmado por HTTP real. Si el wallet lo rechaza, no se movió nada.
+  let bet;
+  try {
+    bet = await signedWalletCall('/api/wallet/bet', {
+      transaction_id: transactionId,
+      player_id: playerId,
+      round_id: roundId,
+      game: OWN_GAME_ID,
+      amount: betCents,
+    });
+  } catch (err) {
+    if (err instanceof WalletCallError) {
+      if (err.code === 'INSUFFICIENT_FUNDS') {
+        return ownGameError(res, 400, 'INSUFFICIENT_FUNDS', 'Saldo insuficiente para esta apuesta.');
+      }
+      if (err.code === 'ACCOUNT_FROZEN') {
+        return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+      }
+      if (['INVALID_AMOUNT', 'PLAYER_NOT_FOUND', 'DUPLICATE_TRANSACTION'].includes(err.code)) {
+        return ownGameError(res, 400, err.code, err.message);
+      }
+    }
+    console.error('[own-game] wallet bet falló:', err);
+    return ownGameError(res, 502, 'WALLET_ERROR', 'No se pudo debitar la apuesta. Intentá de nuevo.');
+  }
+
+  // 2) La apuesta ya salió. De acá en más, cualquier falla dispara rollback.
+  let reels;
+  let outcome;
+  try {
+    reels = OWN_GAME_TEST_FORCE_REELS ? [...OWN_GAME_TEST_FORCE_REELS] : spinResult(OWN_GAME);
+    outcome = payoutFor(reels, betCents);
+  } catch (err) {
+    console.error('[own-game] sorteo falló:', err);
+    return abortOwnGameSpin(res, {
+      user,
+      betCents,
+      transactionId,
+      rollbackAfterBet: bet.balanceCents,
+      reason: `RNG_FAILED: ${err.message}`,
+    });
+  }
+
+  let balanceCents = bet.balanceCents;
+  let winCents = outcome.winCents;
+
+  // 3) Si hay premio, win firmado con transaction_id nuevo.
+  if (winCents > 0) {
+    try {
+      if (OWN_GAME_TEST_FAIL_WIN) {
+        throw new WalletCallError('TEST_FAIL_WIN', 'Falla simulada del win (hook de test)');
+      }
+      const win = await signedWalletCall('/api/wallet/win', {
+        transaction_id: `own-w-${randomHex()}`,
+        player_id: playerId,
+        round_id: roundId,
+        game: OWN_GAME_ID,
+        amount: winCents,
+      });
+      balanceCents = win.balanceCents;
+    } catch (err) {
+      console.error('[own-game] wallet win falló:', err);
+      return abortOwnGameSpin(res, {
+        user,
+        betCents,
+        transactionId,
+        rollbackAfterBet: bet.balanceCents,
+        reason: `WIN_FAILED: ${err.code || err.message}`,
+      });
+    }
+  }
+
+  return json(res, 200, {
+    reels,
+    winCents,
+    balanceCents,
+    betCents,
+    transactionId,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Juegos propios: Crash y Ruleta (wallet API firmado)                */
+/* ------------------------------------------------------------------ */
+
+// Lectura de body JSON para los endpoints de juegos. Body vacío = {}.
+async function readJsonRequest(req) {
+  let text;
+  try {
+    ({ text } = await readJsonBody(req));
+  } catch {
+    return { ok: false, message: 'No se pudo leer el body del request.' };
+  }
+  if (!text.trim()) return { ok: true, body: {} };
+  try {
+    const body = JSON.parse(text);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { ok: false, message: 'El body tiene que ser un objeto JSON.' };
+    }
+    return { ok: true, body };
+  } catch {
+    return { ok: false, message: 'El body no es JSON válido.' };
+  }
+}
+
+function walletBetErrorResponse(res, err, label) {
+  if (err instanceof WalletCallError) {
+    if (err.code === 'INSUFFICIENT_FUNDS') {
+      return ownGameError(res, 400, 'INSUFFICIENT_FUNDS', 'Saldo insuficiente para esta apuesta.');
+    }
+    if (err.code === 'ACCOUNT_FROZEN') {
+      return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+    }
+    if (['INVALID_AMOUNT', 'PLAYER_NOT_FOUND', 'DUPLICATE_TRANSACTION'].includes(err.code)) {
+      return ownGameError(res, 400, err.code, err.message);
+    }
+  }
+  console.error(`[${label}] wallet bet falló:`, err);
+  return ownGameError(res, 502, 'WALLET_ERROR', 'No se pudo debitar la apuesta. Intentá de nuevo.');
+}
+
+const currentBalanceCents = (userId) => ledger.userBalances(userId).totalCents;
+
+/* ---------- Crash multijugador: ronda global, SSE y provably fair ---------- */
+
+// Configuración (env permite timing corto en tests y k configurable).
+const CRASH_MULTI_WAIT_MS = (() => {
+  const n = Number(process.env.CRASH_WAIT_MS);
+  return Number.isFinite(n) && n >= 20 ? Math.floor(n) : 7000;
+})();
+const CRASH_MULTI_CRASHED_MS = (() => {
+  const n = Number(process.env.CRASH_CRASHED_MS);
+  return Number.isFinite(n) && n >= 20 ? Math.floor(n) : 3000;
+})();
+const CRASH_MULTI_K = (() => {
+  const n = Number(process.env.CRASH_GROWTH_K);
+  return Number.isFinite(n) && n > 0.01 && n <= 5 ? n : CRASH_GROWTH_K;
+})();
+const CRASH_BOTS = (() => {
+  const raw = process.env.CRASH_BOTS;
+  if (raw == null || raw === '') return 6;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= 30 ? n : 6;
+})();
+const CRASH_TICK_MS = Math.max(10, Math.min(100, Math.floor(Math.min(CRASH_MULTI_WAIT_MS, CRASH_MULTI_CRASHED_MS) / 4) || 100));
+const CRASH_AUTO_MIN_X100 = 101;
+const CRASH_AUTO_MAX_X100 = 100000; // 1000.00×
+
+const CRASH_BOT_NAMES = ['Luna', 'Tano', 'Mica', 'Nico', 'Sofi', 'Bruno', 'Vale', 'Fede', 'Caro', 'Rulo', 'Dante', 'Pipa', 'Nara', 'Titi'];
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS crash_rounds_multi (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_number     INTEGER NOT NULL UNIQUE,
+    crash_point_x100 INTEGER NOT NULL,
+    seed             TEXT NOT NULL,
+    seed_hash        TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    started_at       TEXT,
+    crashed_at       TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS crash_bets (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id            INTEGER NOT NULL REFERENCES crash_rounds_multi(id),
+    user_id             INTEGER,
+    bet_cents           INTEGER NOT NULL,
+    auto_cashout_x100   INTEGER,
+    status              TEXT NOT NULL,
+    cashout_mult_x100   INTEGER,
+    payout_cents        INTEGER,
+    created_at          TEXT NOT NULL,
+    cashed_at           TEXT,
+    is_bot              INTEGER NOT NULL DEFAULT 0,
+    bot_name            TEXT,
+    bet_tx_id           TEXT,
+    win_tx_id           TEXT,
+    UNIQUE(round_id, user_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_crash_bets_round ON crash_bets(round_id);
+  CREATE INDEX IF NOT EXISTS idx_crash_bets_user ON crash_bets(user_id, id DESC);
+`);
+
+const crashEngine = {
+  started: false,
+  timer: null,
+  phase: 'waiting', // waiting | running | crashed
+  round: null,
+  phaseStartedAt: 0,
+  phaseEndsAt: 0,
+  runningStartedAt: 0,
+  crashElapsedMs: 0,
+  botPlans: [],
+  inFlightBets: new Set(),
+  cashPromises: new Map(), // betId -> Promise (idempotencia + auto-cashout sin doble crédito)
+  sseClients: new Map(), // id -> { id, res, userId, connectedAt }
+  sseSeq: 0,
+  lastTickAt: 0,
+  lastKeepAliveAt: 0,
+};
+
+/* ---------- Helpers puros de la ronda global ---------- */
+
+function crashRawMult(elapsedMs) {
+  return Math.exp((CRASH_MULTI_K * Math.max(0, Number(elapsedMs) || 0)) / 1000);
+}
+
+function crashIsBusted(cp, elapsedMs) {
+  const point = Number(cp);
+  if (!Number.isFinite(point)) return true;
+  if (point <= 1) return true;
+  const crashAt = (Math.log(point) / CRASH_MULTI_K) * 1000;
+  return elapsedMs > crashAt + 1e-9 || crashRawMult(elapsedMs) > point + 1e-9;
+}
+
+// Multiplicador pagable en centésimas (entero, truncado a 2 decimales, tope crash point).
+function crashPayableMultX100(cpX100, elapsedMs) {
+  const raw = crashRawMult(elapsedMs);
+  return Math.min(Math.floor(raw * 100 + 1e-9), Number(cpX100));
+}
+
+function maskEmail(email) {
+  const s = String(email || '');
+  const at = s.indexOf('@');
+  if (at <= 0) return 'jugador';
+  const local = s.slice(0, at);
+  return local.slice(0, 1) + '***' + s.slice(at);
+}
+
+function crashPublicRound(row) {
+  return {
+    roundId: Number(row.id),
+    roundNumber: Number(row.round_number),
+    seedHash: row.seed_hash,
+    status: row.status,
+    createdAt: row.created_at,
+    startedAt: row.started_at || null,
+  };
+}
+
+function crashPublicBets(roundId) {
+  const rows = db
+    .prepare(
+      `SELECT b.*, u.email AS email
+         FROM crash_bets b LEFT JOIN users u ON u.id = b.user_id
+        WHERE b.round_id = ? ORDER BY b.id ASC`,
+    )
+    .all(roundId);
+  return rows.map((b) => ({
+    betId: Number(b.id),
+    name: Number(b.is_bot) === 1 ? String(b.bot_name || 'Bot') : maskEmail(b.email),
+    isBot: Number(b.is_bot) === 1,
+    betCents: Number(b.bet_cents),
+    autoCashoutX100: b.auto_cashout_x100 == null ? null : Number(b.auto_cashout_x100),
+    status: b.status,
+    cashoutMultX100: b.cashout_mult_x100 == null ? null : Number(b.cashout_mult_x100),
+    payoutCents: b.payout_cents == null ? 0 : Number(b.payout_cents),
+  }));
+}
+
+function crashMyBet(roundId, userId) {
+  const b = db.prepare('SELECT * FROM crash_bets WHERE round_id = ? AND user_id = ? AND is_bot = 0').get(roundId, userId);
+  if (!b) return null;
+  return {
+    betId: Number(b.id),
+    betCents: Number(b.bet_cents),
+    autoCashoutX100: b.auto_cashout_x100 == null ? null : Number(b.auto_cashout_x100),
+    status: b.status,
+    cashoutMult: b.cashout_mult_x100 == null ? null : Number(b.cashout_mult_x100) / 100,
+    cashoutMultX100: b.cashout_mult_x100 == null ? null : Number(b.cashout_mult_x100),
+    payoutCents: b.payout_cents == null ? 0 : Number(b.payout_cents),
+    createdAt: b.created_at,
+    cashedAt: b.cashed_at || null,
+  };
+}
+
+function crashRecentHistory(limit = 15) {
+  const rows = db
+    .prepare("SELECT * FROM crash_rounds_multi WHERE status = 'crashed' ORDER BY round_number DESC LIMIT ?")
+    .all(limit);
+  return rows.map((r) => ({
+    roundId: Number(r.id),
+    roundNumber: Number(r.round_number),
+    crashPoint: Number(r.crash_point_x100) / 100,
+    crashPointX100: Number(r.crash_point_x100),
+    seed: r.seed,
+    seedHash: r.seed_hash,
+    crashedAt: r.crashed_at,
+    at: r.crashed_at || r.started_at || r.created_at,
+  }));
+}
+
+function crashPersonalHistory(userId, limit = 10) {
+  const rows = db
+    .prepare(
+      `SELECT b.*, r.round_number AS round_number, r.crash_point_x100 AS crash_point_x100, r.crashed_at AS crashed_at
+         FROM crash_bets b JOIN crash_rounds_multi r ON r.id = b.round_id
+        WHERE b.user_id = ? AND b.is_bot = 0 AND b.status IN ('cashed_out', 'lost')
+        ORDER BY b.id DESC LIMIT ?`,
+    )
+    .all(userId, limit);
+  return rows.map((b) => ({
+    roundId: Number(b.round_id),
+    roundNumber: Number(b.round_number),
+    betCents: Number(b.bet_cents),
+    status: b.status,
+    cashoutMult: b.cashout_mult_x100 == null ? null : Number(b.cashout_mult_x100) / 100,
+    cashoutMultX100: b.cashout_mult_x100 == null ? null : Number(b.cashout_mult_x100),
+    payoutCents: b.payout_cents == null ? 0 : Number(b.payout_cents),
+    crashPoint: Number(b.crash_point_x100) / 100,
+    autoCashoutX100: b.auto_cashout_x100 == null ? null : Number(b.auto_cashout_x100),
+    at: b.cashed_at || b.created_at,
+    cashedAt: b.cashed_at || null,
+    crashedAt: b.crashed_at || null,
+  }));
+}
+
+function crashSnapshotFor(userId) {
+  const now = Date.now();
+  const round = crashEngine.round;
+  const phase = crashEngine.phase;
+  let elapsedMs = 0;
+  let multiplier = 1;
+  if (round) {
+    const cp = Number(round.crash_point_x100) / 100;
+    if (phase === 'running') {
+      elapsedMs = Math.max(0, now - crashEngine.phaseStartedAt);
+      multiplier = crashPayableMultX100(Number(round.crash_point_x100), elapsedMs) / 100;
+    } else if (phase === 'crashed') {
+      elapsedMs = crashEngine.crashElapsedMs || 0;
+      multiplier = cp;
+    }
+  }
+  const pub = round ? crashPublicRound(round) : null;
+  const snap = {
+    phase,
+    running: phase === 'running',
+    round: pub,
+    roundId: pub ? pub.roundId : null,
+    roundNumber: pub ? pub.roundNumber : null,
+    elapsedMs,
+    multiplier,
+    seedHash: round ? round.seed_hash : null,
+    phaseEndsAt: crashEngine.phaseEndsAt,
+    serverNow: now,
+    waitMs: CRASH_MULTI_WAIT_MS,
+    crashedMs: CRASH_MULTI_CRASHED_MS,
+    k: CRASH_MULTI_K,
+    bets: round ? crashPublicBets(round.id) : [],
+    myBet: userId && round ? crashMyBet(round.id, userId) : null,
+    history: crashRecentHistory(15),
+    myHistory: userId ? crashPersonalHistory(userId, 10) : [],
+  };
+  if (userId) snap.balanceCents = currentBalanceCents(userId);
+  if (phase === 'crashed' && round) {
+    snap.seed = round.seed;
+    snap.crashPoint = Number(round.crash_point_x100) / 100;
+    snap.crashPointX100 = Number(round.crash_point_x100);
+  }
+  return snap;
+}
+
+/* ---------- SSE ---------- */
+
+function sseFrame(event, data) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function writeSse(res, event, data) {
+  try {
+    res.write(sseFrame(event, data));
+  } catch {
+    /* el cliente se cayó; el cleanup de close lo saca */
+  }
+}
+
+function broadcastCrash(event, data) {
+  if (crashEngine.sseClients.size === 0) return;
+  const frame = sseFrame(event, data);
+  for (const [id, client] of crashEngine.sseClients) {
+    try {
+      client.res.write(frame);
+    } catch {
+      crashEngine.sseClients.delete(id);
+      try {
+        client.res.end();
+      } catch {}
+    }
+  }
+}
+
+function sendStateToUser(userId) {
+  for (const client of crashEngine.sseClients.values()) {
+    if (Number(client.userId) === Number(userId)) writeSse(client.res, 'state', crashSnapshotFor(client.userId));
+  }
+}
+
+function sendStateToAll() {
+  for (const client of crashEngine.sseClients.values()) writeSse(client.res, 'state', crashSnapshotFor(client.userId));
+}
+
+function handleCrashStream(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para ver Crash.');
+  try {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    if (res.socket && typeof res.socket.setTimeout === 'function') res.socket.setTimeout(0);
+    res.write('retry: 2000\n\n');
+    const id = ++crashEngine.sseSeq;
+    crashEngine.sseClients.set(id, { id, res, userId: user.id, connectedAt: Date.now() });
+    crashSyncPhase(Date.now());
+    writeSse(res, 'state', crashSnapshotFor(user.id));
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      crashEngine.sseClients.delete(id);
+      try {
+        res.end();
+      } catch {}
+    };
+    req.on('close', cleanup);
+    req.on('error', cleanup);
+    res.on('error', cleanup);
+    res.on('close', cleanup);
+  } catch (err) {
+    console.error('[crash] SSE falló:', err);
+    try {
+      res.end();
+    } catch {}
+  }
+  return undefined;
+}
+
+/* ---------- Fases de la ronda global ---------- */
+
+function crashCreateRound(now) {
+  const last = db.prepare('SELECT COALESCE(MAX(round_number), 0) AS n FROM crash_rounds_multi').get();
+  const roundNumber = Number(last.n) + 1;
+  const seed = generateSeed();
+  const hash = seedHash(seed);
+  const derived = crashPointFromSeed(seed);
+  const cp = CRASH_TEST_FORCE_CRASH != null ? CRASH_TEST_FORCE_CRASH : derived;
+  const cpX100 = Math.round(cp * 100);
+  db.prepare(
+    `INSERT INTO crash_rounds_multi (round_number, crash_point_x100, seed, seed_hash, status, created_at)
+     VALUES (?, ?, ?, ?, 'waiting', ?)`,
+  ).run(roundNumber, cpX100, seed, hash, new Date(now).toISOString());
+  return db.prepare('SELECT * FROM crash_rounds_multi WHERE round_number = ?').get(roundNumber);
+}
+
+function crashPlanBots(now) {
+  if (CRASH_BOTS <= 0) return [];
+  const count = Math.max(1, CRASH_BOTS - Math.floor(Math.random() * Math.min(3, CRASH_BOTS)));
+  const names = [...CRASH_BOT_NAMES].sort(() => Math.random() - 0.5).slice(0, count);
+  const betChoices = [50, 100, 100, 200, 250, 500, 500, 1000, 1500, 2000];
+  const autoChoices = [120, 130, 140, 150, 150, 170, 180, 200, 200, 230, 260, 300, 400, 500];
+  const windowMs = Math.max(10, CRASH_MULTI_WAIT_MS * 0.78);
+  return names.map((name) => ({
+    name,
+    placed: false,
+    betCents: betChoices[Math.floor(Math.random() * betChoices.length)],
+    autoX100: autoChoices[Math.floor(Math.random() * autoChoices.length)],
+    placeAt: now + 40 + Math.floor(Math.random() * windowMs),
+  }));
+}
+
+function crashEnterWaiting(now) {
+  const row = crashCreateRound(now);
+  crashEngine.round = row;
+  crashEngine.phase = 'waiting';
+  crashEngine.phaseStartedAt = now;
+  crashEngine.phaseEndsAt = now + CRASH_MULTI_WAIT_MS;
+  crashEngine.runningStartedAt = 0;
+  crashEngine.crashElapsedMs = 0;
+  crashEngine.botPlans = crashPlanBots(now);
+  broadcastCrash('waiting', {
+    phase: 'waiting',
+    round: crashPublicRound(row),
+    roundId: Number(row.id),
+    roundNumber: Number(row.round_number),
+    phaseEndsAt: crashEngine.phaseEndsAt,
+    waitMs: CRASH_MULTI_WAIT_MS,
+    serverNow: now,
+    history: crashRecentHistory(15),
+    bets: [],
+  });
+  sendStateToAll();
+}
+
+function crashEnterRunning(now) {
+  const round = crashEngine.round;
+  if (!round) return;
+  const cpX100 = Number(round.crash_point_x100);
+  const cp = cpX100 / 100;
+  const durationMs = cp <= 1 ? 0 : Math.max(0, Math.floor((Math.log(cp) / CRASH_MULTI_K) * 1000));
+  const startedIso = new Date(now).toISOString();
+  db.prepare("UPDATE crash_rounds_multi SET status = 'running', started_at = ? WHERE id = ?").run(startedIso, round.id);
+  round.status = 'running';
+  round.started_at = startedIso;
+  crashEngine.phase = 'running';
+  crashEngine.phaseStartedAt = now;
+  crashEngine.runningStartedAt = now;
+  crashEngine.phaseEndsAt = now + durationMs;
+  crashEngine.botPlans = [];
+  crashEngine.lastTickAt = 0;
+  broadcastCrash('tick', {
+    phase: 'running',
+    roundId: Number(round.id),
+    roundNumber: Number(round.round_number),
+    elapsedMs: 0,
+    multiplier: 1,
+    serverNow: now,
+    phaseEndsAt: crashEngine.phaseEndsAt,
+  });
+}
+
+function crashEnterCrashed(now) {
+  const round = crashEngine.round;
+  if (!round) return;
+  const cpX100 = Number(round.crash_point_x100);
+  const placed = db.prepare("SELECT id FROM crash_bets WHERE round_id = ? AND status = 'placed'").all(round.id);
+  for (const b of placed) {
+    // Un cobro ya evaluado antes del crash sigue su curso (no se marca lost).
+    if (crashEngine.cashPromises.has(Number(b.id))) continue;
+    db.prepare("UPDATE crash_bets SET status = 'lost', payout_cents = 0, cashout_mult_x100 = NULL WHERE id = ? AND status = 'placed'").run(b.id);
+  }
+  const crashedIso = new Date(now).toISOString();
+  db.prepare("UPDATE crash_rounds_multi SET status = 'crashed', crashed_at = ? WHERE id = ?").run(crashedIso, round.id);
+  round.status = 'crashed';
+  round.crashed_at = crashedIso;
+  crashEngine.phase = 'crashed';
+  crashEngine.phaseStartedAt = now;
+  crashEngine.phaseEndsAt = now + CRASH_MULTI_CRASHED_MS;
+  crashEngine.crashElapsedMs = crashEngine.runningStartedAt ? Math.max(0, now - crashEngine.runningStartedAt) : 0;
+  crashEngine.botPlans = [];
+  const bets = crashPublicBets(round.id);
+  const history = crashRecentHistory(15);
+  broadcastCrash('crashed', {
+    phase: 'crashed',
+    roundId: Number(round.id),
+    roundNumber: Number(round.round_number),
+    crashPoint: cpX100 / 100,
+    crashPointX100: cpX100,
+    seed: round.seed,
+    seedHash: round.seed_hash,
+    elapsedMs: crashEngine.crashElapsedMs,
+    bets,
+    history,
+    serverNow: now,
+  });
+  sendStateToAll();
+}
+
+// Avanza las fases cuyo timer venció. Se llama desde el tick y al entrar cada request.
+function crashSyncPhase(now) {
+  if (!crashEngine.started) return;
+  let guard = 0;
+  while (now >= crashEngine.phaseEndsAt && guard++ < 6) {
+    if (crashEngine.phase === 'waiting') crashEnterRunning(now);
+    else if (crashEngine.phase === 'running') crashEnterCrashed(now);
+    else crashEnterWaiting(now);
+  }
+}
+
+/* ---------- Bots de ambiente (is_bot = 1, nunca tocan el ledger) ---------- */
+
+function crashProcessBotPlans(now) {
+  if (!crashEngine.botPlans.length || crashEngine.phase !== 'waiting' || !crashEngine.round) return;
+  const round = crashEngine.round;
+  for (const plan of crashEngine.botPlans) {
+    if (plan.placed || now < plan.placeAt) continue;
+    plan.placed = true;
+    try {
+      const info = db
+        .prepare(
+          `INSERT INTO crash_bets (round_id, user_id, bet_cents, auto_cashout_x100, status, created_at, is_bot, bot_name)
+           VALUES (?, NULL, ?, ?, 'placed', ?, 1, ?)`,
+        )
+        .run(round.id, plan.betCents, plan.autoX100, new Date(now).toISOString(), plan.name);
+      broadcastCrash('bet', {
+        betId: Number(info.lastInsertRowid),
+        roundId: Number(round.id),
+        roundNumber: Number(round.round_number),
+        name: plan.name,
+        isBot: true,
+        betCents: plan.betCents,
+        autoCashoutX100: plan.autoX100,
+        status: 'placed',
+      });
+    } catch (err) {
+      console.error('[crash] apuesta de bot falló:', err.message);
+    }
+  }
+}
+
+function crashSettleBotCashout(bet, multX100, now) {
+  const payout = Math.round((Number(bet.bet_cents) * multX100) / 100);
+  const upd = db
+    .prepare(
+      "UPDATE crash_bets SET status = 'cashed_out', cashout_mult_x100 = ?, payout_cents = ?, cashed_at = ? WHERE id = ? AND status = 'placed'",
+    )
+    .run(multX100, payout, new Date(now).toISOString(), bet.id);
+  if (Number(upd.changes) !== 1) return;
+  broadcastCrash('cashout', {
+    betId: Number(bet.id),
+    roundId: Number(bet.round_id),
+    roundNumber: crashEngine.round ? Number(crashEngine.round.round_number) : null,
+    name: String(bet.bot_name || 'Bot'),
+    isBot: true,
+    multiplier: multX100 / 100,
+    multiplierX100: multX100,
+    winCents: payout,
+    betCents: Number(bet.bet_cents),
+    elapsedMs: crashEngine.phase === 'running' ? Math.max(0, now - crashEngine.phaseStartedAt) : 0,
+    auto: true,
+  });
+}
+
+/* ---------- Cobro atómico e idempotente (manual y auto-cashout) ---------- */
+
+function crashSettleCashout(bet, { auto = false } = {}) {
+  const key = Number(bet.id);
+  if (crashEngine.cashPromises.has(key)) return crashEngine.cashPromises.get(key);
+  const promise = (async () => {
+    const round = crashEngine.round;
+    const roundOk = !!round && Number(round.id) === Number(bet.round_id);
+    const freshRound = roundOk ? round : db.prepare('SELECT * FROM crash_rounds_multi WHERE id = ?').get(bet.round_id);
+    const cpX100 = freshRound ? Number(freshRound.crash_point_x100) : 100;
+    const nowMs = Date.now();
+    const elapsedMs = roundOk && crashEngine.phase === 'running' ? Math.max(0, nowMs - crashEngine.phaseStartedAt) : Infinity;
+    const busted = !roundOk || crashEngine.phase !== 'running' || !Number.isFinite(elapsedMs) || crashIsBusted(cpX100 / 100, elapsedMs);
+
+    if (busted) {
+      db.prepare("UPDATE crash_bets SET status = 'lost', payout_cents = 0 WHERE id = ? AND status = 'placed'").run(key);
+      return {
+        busted: true,
+        mulX100: 0,
+        winCents: 0,
+        crashPoint: cpX100 / 100,
+        betCents: Number(bet.bet_cents),
+        balanceCents: currentBalanceCents(Number(bet.user_id)),
+        roundId: freshRound ? Number(freshRound.id) : Number(bet.round_id),
+        roundNumber: freshRound ? Number(freshRound.round_number) : null,
+        betId: key,
+      };
+    }
+
+    const mulX100 = crashPayableMultX100(cpX100, elapsedMs);
+    const winCents = Math.round((Number(bet.bet_cents) * mulX100) / 100);
+    let win;
+    try {
+      if (CRASH_TEST_FAIL_WIN) throw new WalletCallError('TEST_FAIL_WIN', 'Falla simulada del win (hook de test)');
+      win = await signedWalletCall('/api/wallet/win', {
+        transaction_id: `crash-w-${randomHex()}`,
+        player_id: Number(bet.user_id),
+        round_id: `crash-m-${round.id}`,
+        game: CRASH_GAME_ID,
+        amount: winCents,
+      });
+    } catch (err) {
+      console.error('[crash] wallet win falló:', err);
+      try {
+        const rb = await rollbackBetWithRetry({ playerId: Number(bet.user_id), originalTransactionId: bet.bet_tx_id, prefix: 'crash-r' });
+        db.prepare("UPDATE crash_bets SET status = 'void', payout_cents = 0 WHERE id = ? AND status = 'placed'").run(key);
+        return {
+          error: 'CASHOUT_ABORTED',
+          message: 'No se pudo acreditar el premio. Te devolvimos la apuesta.',
+          rolledBack: true,
+          balanceCents: rb.balanceCents,
+          betCents: Number(bet.bet_cents),
+          roundId: Number(round.id),
+          roundNumber: Number(round.round_number),
+          betId: key,
+        };
+      } catch (rbErr) {
+        console.error(`[crash] ROLLBACK FALLÓ para ${bet.bet_tx_id}:`, rbErr);
+        db.prepare("UPDATE crash_bets SET status = 'lost', payout_cents = 0 WHERE id = ? AND status = 'placed'").run(key);
+        return {
+          error: 'ROLLBACK_FAILED',
+          message: 'No se pudo acreditar el premio ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+          rolledBack: false,
+          balanceCents: currentBalanceCents(Number(bet.user_id)),
+          betCents: Number(bet.bet_cents),
+          roundId: Number(round.id),
+          roundNumber: Number(round.round_number),
+          betId: key,
+        };
+      }
+    }
+
+    const upd = db
+      .prepare(
+        "UPDATE crash_bets SET status = 'cashed_out', cashout_mult_x100 = ?, payout_cents = ?, win_tx_id = ?, cashed_at = ? WHERE id = ? AND status = 'placed'",
+      )
+      .run(mulX100, winCents, win.transactionId, new Date().toISOString(), key);
+    if (Number(upd.changes) !== 1) {
+      const fresh = db.prepare('SELECT * FROM crash_bets WHERE id = ?').get(key);
+      if (fresh && fresh.status === 'cashed_out') {
+        return {
+          busted: false,
+          mulX100: Number(fresh.cashout_mult_x100),
+          winCents: Number(fresh.payout_cents),
+          balanceCents: win.balanceCents,
+          roundId: Number(round.id),
+          roundNumber: Number(round.round_number),
+          betId: key,
+        };
+      }
+      console.error(`[crash] cashout bet ${key}: el UPDATE no aplicó (status ${fresh?.status})`);
+    }
+
+    const userRow = db.prepare('SELECT email FROM users WHERE id = ?').get(Number(bet.user_id));
+    broadcastCrash('cashout', {
+      betId: key,
+      roundId: Number(round.id),
+      roundNumber: Number(round.round_number),
+      name: userRow ? maskEmail(userRow.email) : 'jugador',
+      isBot: false,
+      multiplier: mulX100 / 100,
+      multiplierX100: mulX100,
+      winCents,
+      betCents: Number(bet.bet_cents),
+      elapsedMs: Math.round(elapsedMs),
+      auto: !!auto,
+    });
+    sendStateToUser(Number(bet.user_id));
+    return {
+      busted: false,
+      mulX100,
+      winCents,
+      balanceCents: win.balanceCents,
+      roundId: Number(round.id),
+      roundNumber: Number(round.round_number),
+      betId: key,
+    };
+  })();
+  crashEngine.cashPromises.set(key, promise);
+  promise
+    .finally(() => {
+      if (crashEngine.cashPromises.get(key) === promise) crashEngine.cashPromises.delete(key);
+    })
+    .catch(() => {});
+  return promise;
+}
+
+/* ---------- Tick del motor (100 ms o menos según timing configurado) ---------- */
+
+function crashEngineTick() {
+  const now = Date.now();
+  try {
+    crashSyncPhase(now);
+    if (crashEngine.phase === 'waiting') crashProcessBotPlans(now);
+    if (crashEngine.phase === 'running' && crashEngine.round) {
+      const round = crashEngine.round;
+      const cpX100 = Number(round.crash_point_x100);
+      const cp = cpX100 / 100;
+      const elapsedMs = Math.max(0, now - crashEngine.phaseStartedAt);
+      if (!crashIsBusted(cp, elapsedMs)) {
+        const curX100 = crashPayableMultX100(cpX100, elapsedMs);
+        const due = db
+          .prepare(
+            "SELECT * FROM crash_bets WHERE round_id = ? AND status = 'placed' AND auto_cashout_x100 IS NOT NULL AND auto_cashout_x100 <= ? ORDER BY id ASC",
+          )
+          .all(round.id, curX100);
+        for (const bet of due) {
+          if (crashEngine.cashPromises.has(Number(bet.id))) continue;
+          if (Number(bet.is_bot) === 1) crashSettleBotCashout(bet, curX100, now);
+          else crashSettleCashout(bet, { auto: true }).catch((err) => console.error('[crash] auto-cashout falló:', err));
+        }
+        if (now - crashEngine.lastTickAt >= 250) {
+          crashEngine.lastTickAt = now;
+          broadcastCrash('tick', {
+            phase: 'running',
+            roundId: Number(round.id),
+            roundNumber: Number(round.round_number),
+            elapsedMs,
+            multiplier: curX100 / 100,
+            serverNow: now,
+          });
+        }
+      }
+    }
+    if (crashEngine.sseClients.size && now - crashEngine.lastKeepAliveAt >= 15000) {
+      crashEngine.lastKeepAliveAt = now;
+      for (const [id, client] of crashEngine.sseClients) {
+        try {
+          client.res.write(': keep-alive\n\n');
+        } catch {
+          crashEngine.sseClients.delete(id);
+          try {
+            client.res.end();
+          } catch {}
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[crash] tick error:', err);
+  }
+}
+
+/* ---------- Arranque, recuperación tras reinicio y apagado ---------- */
+
+// Al arrancar: las rondas waiting/running viejas quedan 'void'. A las apuestas
+// reales 'placed' se les devuelve la plata con rollback firmado (los bots no
+// tocaron el ledger, solo se marcan void).
+async function crashRecoverOnStartup() {
+  const open = db.prepare("SELECT * FROM crash_rounds_multi WHERE status IN ('waiting', 'running')").all();
+  for (const r of open) {
+    const placed = db.prepare("SELECT * FROM crash_bets WHERE round_id = ? AND status = 'placed'").all(r.id);
+    for (const b of placed) {
+      const isBot = Number(b.is_bot) === 1 || !b.user_id || !b.bet_tx_id;
+      if (isBot) {
+        db.prepare("UPDATE crash_bets SET status = 'void', payout_cents = 0 WHERE id = ?").run(b.id);
+        continue;
+      }
+      try {
+        await rollbackBetWithRetry({ playerId: Number(b.user_id), originalTransactionId: b.bet_tx_id, prefix: 'crash-r' });
+        db.prepare("UPDATE crash_bets SET status = 'void', payout_cents = 0 WHERE id = ?").run(b.id);
+        console.log(`[crash] reinicio: devuelta la apuesta de user ${b.user_id} (ronda ${r.round_number}, bet ${b.id})`);
+      } catch (err) {
+        if (err instanceof WalletCallError && err.code === 'DUPLICATE_TRANSACTION') {
+          // Ya estaba revertida (reinicio durante el rollback): nada colgado.
+          db.prepare("UPDATE crash_bets SET status = 'void', payout_cents = 0 WHERE id = ?").run(b.id);
+        } else {
+          console.error(`[crash] rollback en reinicio falló para bet ${b.id}:`, err);
+        }
+      }
+    }
+    db.prepare("UPDATE crash_rounds_multi SET status = 'void' WHERE id = ?").run(r.id);
+  }
+  // Restos de rondas ya cerradas: una apuesta 'placed' en ronda crashed perdió; en void, se anula.
+  db.prepare(
+    "UPDATE crash_bets SET status = 'lost', payout_cents = 0 WHERE status = 'placed' AND round_id IN (SELECT id FROM crash_rounds_multi WHERE status = 'crashed')",
+  ).run();
+  db.prepare(
+    "UPDATE crash_bets SET status = 'void', payout_cents = 0 WHERE status = 'placed' AND round_id IN (SELECT id FROM crash_rounds_multi WHERE status = 'void')",
+  ).run();
+}
+
+function crashEngineStart() {
+  if (crashEngine.started) return;
+  crashEngine.started = true;
+  crashEngine.lastKeepAliveAt = Date.now();
+  crashEnterWaiting(Date.now());
+  crashEngine.timer = setInterval(crashEngineTick, CRASH_TICK_MS);
+}
+
+function crashEngineShutdown() {
+  if (crashEngine.timer) clearInterval(crashEngine.timer);
+  crashEngine.timer = null;
+  crashEngine.started = false;
+  for (const [id, client] of crashEngine.sseClients) {
+    crashEngine.sseClients.delete(id);
+    try {
+      client.res.end();
+    } catch {}
+  }
+}
+
+/* ---------- Endpoints HTTP de Crash ---------- */
+
+function crashValidateAutoCashout(raw) {
+  if (raw == null) return { ok: true, value: null };
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < CRASH_AUTO_MIN_X100 || raw > CRASH_AUTO_MAX_X100) {
+    return {
+      ok: false,
+      message: `El auto-cobro tiene que ser un entero en centésimas entre ${CRASH_AUTO_MIN_X100} (1.01×) y ${CRASH_AUTO_MAX_X100} (1000.00×).`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+async function handleCrashBet(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Crash.');
+
+  const parsed = await readJsonRequest(req);
+  if (!parsed.ok) return ownGameError(res, 400, 'INVALID_BET', `${parsed.message} Mandá { betCents, autoCashoutX100? }.`);
+  const betCheck = validateCrashBet(parsed.body.betCents);
+  if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
+  const autoCheck = crashValidateAutoCashout(parsed.body.autoCashoutX100);
+  if (!autoCheck.ok) return ownGameError(res, 400, 'INVALID_BET', autoCheck.message);
+  if (Number(user.frozen) === 1) {
+    return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+  }
+
+  const betCents = parsed.body.betCents;
+  const autoX100 = autoCheck.value;
+  const playerId = user.id;
+
+  crashSyncPhase(Date.now());
+  if (!crashEngine.started || crashEngine.phase !== 'waiting' || !crashEngine.round) {
+    return ownGameError(res, 409, 'BETTING_CLOSED', 'Las apuestas están cerradas: esperá el próximo vuelo.');
+  }
+  const round = crashEngine.round;
+  const roundId = Number(round.id);
+  const flightKey = `${roundId}:${playerId}`;
+  if (crashEngine.inFlightBets.has(flightKey)) {
+    return ownGameError(res, 409, 'BET_IN_PROGRESS', 'Tu apuesta anterior se está confirmando. Esperá un instante.');
+  }
+  const existing = db.prepare('SELECT id FROM crash_bets WHERE round_id = ? AND user_id = ? AND is_bot = 0').get(roundId, playerId);
+  if (existing) {
+    return ownGameError(res, 409, 'ALREADY_BET', 'Ya apostaste en esta ronda. Esperá el próximo vuelo.');
+  }
+
+  crashEngine.inFlightBets.add(flightKey);
+  try {
+    const betTxId = `crash-${randomHex()}`;
+    let walletBet;
+    try {
+      walletBet = await signedWalletCall('/api/wallet/bet', {
+        transaction_id: betTxId,
+        player_id: playerId,
+        round_id: `crash-m-${roundId}`,
+        game: CRASH_GAME_ID,
+        amount: betCents,
+      });
+    } catch (err) {
+      return walletBetErrorResponse(res, err, 'crash');
+    }
+
+    // La apuesta ya salió. Si la ronda dejó de estar en WAITING mientras se
+    // debitaba, se devuelve la plata y no se registra nada.
+    const afterBet = Date.now();
+    crashSyncPhase(afterBet);
+    if (!crashEngine.round || Number(crashEngine.round.id) !== roundId || crashEngine.phase !== 'waiting') {
+      try {
+        const rb = await rollbackBetWithRetry({ playerId, originalTransactionId: betTxId, prefix: 'crash-r' });
+        return ownGameError(res, 409, 'BETTING_CLOSED', 'Las apuestas se cerraron antes de confirmar tu jugada. Te devolvimos la apuesta.', {
+          rolledBack: true,
+          balanceCents: rb.balanceCents,
+        });
+      } catch (rbErr) {
+        console.error(`[crash] rollback tras cierre falló para ${betTxId}:`, rbErr);
+        return ownGameError(res, 500, 'ROLLBACK_FAILED', 'No se pudo confirmar ni revertir la apuesta. Contactá a soporte con el ID de la transacción.', {
+          rolledBack: false,
+          balanceCents: walletBet.balanceCents,
+          transactionId: betTxId,
+        });
+      }
+    }
+
+    let betId;
+    try {
+      const info = db
+        .prepare(
+          `INSERT INTO crash_bets (round_id, user_id, bet_cents, auto_cashout_x100, status, created_at, is_bot, bet_tx_id)
+           VALUES (?, ?, ?, ?, 'placed', ?, 0, ?)`,
+        )
+        .run(roundId, playerId, betCents, autoX100, new Date(afterBet).toISOString(), betTxId);
+      betId = Number(info.lastInsertRowid);
+    } catch (err) {
+      console.error('[crash] no se pudo registrar la apuesta; rollback del bet:', err);
+      try {
+        const rb = await rollbackBetWithRetry({ playerId, originalTransactionId: betTxId, prefix: 'crash-r' });
+        return ownGameError(res, 409, 'ALREADY_BET', 'Ya hay una apuesta tuya en esta ronda. Te devolvimos la apuesta.', {
+          rolledBack: true,
+          balanceCents: rb.balanceCents,
+        });
+      } catch (rbErr) {
+        console.error(`[crash] rollback tras error de registro falló para ${betTxId}:`, rbErr);
+        return ownGameError(res, 500, 'ROLLBACK_FAILED', 'No se pudo registrar ni revertir la apuesta. Contactá a soporte con el ID de la transacción.', {
+          rolledBack: false,
+          balanceCents: walletBet.balanceCents,
+          transactionId: betTxId,
+        });
+      }
+    }
+
+    broadcastCrash('bet', {
+      betId,
+      roundId,
+      roundNumber: Number(round.round_number),
+      name: maskEmail(user.email),
+      isBot: false,
+      betCents,
+      autoCashoutX100: autoX100,
+      status: 'placed',
+    });
+    sendStateToUser(playerId);
+    return json(res, 200, {
+      roundId,
+      roundNumber: Number(round.round_number),
+      betId,
+      betCents,
+      autoCashoutX100: autoX100,
+      status: 'placed',
+      phase: 'waiting',
+      phaseEndsAt: crashEngine.phaseEndsAt,
+      balanceCents: walletBet.balanceCents,
+    });
+  } finally {
+    crashEngine.inFlightBets.delete(flightKey);
+  }
+}
+
+async function handleCrashCashout(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Crash.');
+
+  // El body se ignora a propósito: el cliente NUNCA decide el multiplicador.
+  try {
+    await readJsonBody(req);
+  } catch {
+    /* body ausente o inválido: no importa, no se usa */
+  }
+
+  const playerId = user.id;
+  crashSyncPhase(Date.now());
+  const round = crashEngine.round;
+  if (!round) return ownGameError(res, 409, 'NO_ACTIVE_ROUND', 'No hay ninguna ronda activa para cobrar.');
+  const roundId = Number(round.id);
+  const cpX100 = Number(round.crash_point_x100);
+  const bet = db.prepare('SELECT * FROM crash_bets WHERE round_id = ? AND user_id = ? AND is_bot = 0').get(roundId, playerId);
+  if (!bet) {
+    return ownGameError(res, 409, 'NO_ACTIVE_ROUND', 'No tenés una apuesta en esta ronda para cobrar.');
+  }
+
+  // Idempotencia: si ya cobró, devuelve exactamente lo persistido sin acreditar de nuevo.
+  if (bet.status === 'cashed_out') {
+    return json(res, 200, {
+      busted: false,
+      roundId,
+      roundNumber: Number(round.round_number),
+      betId: Number(bet.id),
+      multiplier: Number(bet.cashout_mult_x100) / 100,
+      winCents: Number(bet.payout_cents),
+      betCents: Number(bet.bet_cents),
+      balanceCents: currentBalanceCents(playerId),
+      replay: true,
+    });
+  }
+  if (bet.status === 'lost') {
+    return json(res, 200, {
+      busted: true,
+      roundId,
+      roundNumber: Number(round.round_number),
+      betId: Number(bet.id),
+      crashPoint: cpX100 / 100,
+      betCents: Number(bet.bet_cents),
+      winCents: 0,
+      balanceCents: currentBalanceCents(playerId),
+    });
+  }
+  if (bet.status !== 'placed') {
+    return ownGameError(res, 409, 'NO_ACTIVE_ROUND', 'No tenés una apuesta activa para cobrar.');
+  }
+  if (crashEngine.phase === 'waiting') {
+    return ownGameError(res, 409, 'ROUND_NOT_RUNNING', 'La ronda todavía no arrancó. Esperá el despegue.');
+  }
+
+  const result = await crashSettleCashout(bet, { auto: false });
+  if (result.error) {
+    return json(res, 500, {
+      error: { code: result.error, message: result.message },
+      rolledBack: !!result.rolledBack,
+      balanceCents: result.balanceCents,
+      betCents: result.betCents,
+      roundId: result.roundId,
+      transactionId: bet.bet_tx_id,
+    });
+  }
+  if (result.busted) {
+    return json(res, 200, {
+      busted: true,
+      roundId: result.roundId,
+      roundNumber: result.roundNumber,
+      betId: result.betId,
+      crashPoint: result.crashPoint,
+      betCents: result.betCents,
+      winCents: 0,
+      balanceCents: result.balanceCents,
+    });
+  }
+  return json(res, 200, {
+    busted: false,
+    roundId: result.roundId,
+    roundNumber: result.roundNumber,
+    betId: result.betId,
+    multiplier: result.mulX100 / 100,
+    winCents: result.winCents,
+    betCents: Number(bet.bet_cents),
+    balanceCents: result.balanceCents,
+  });
+}
+
+function handleCrashState(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Crash.');
+  crashSyncPhase(Date.now());
+  return json(res, 200, crashSnapshotFor(user.id));
+}
+
+function handleCrashHistory(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para ver tu historial.');
+  return json(res, 200, { rounds: crashPersonalHistory(user.id, 10) });
+}
+
+/* ---------- Ruleta europea ---------- */
+
+async function handleRuletaSpin(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a la Ruleta.');
+
+  const parsed = await readJsonRequest(req);
+  if (!parsed.ok) return ownGameError(res, 400, 'INVALID_BET', `${parsed.message} Mandá { bets: [...] }.`);
+  const check = validateRouletteBets(parsed.body.bets);
+  if (!check.ok) return ownGameError(res, 400, 'INVALID_BET', check.message);
+  if (Number(user.frozen) === 1) {
+    return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+  }
+
+  const playerId = user.id;
+  const bets = check.bets;
+  const totalBetCents = check.totalBetCents;
+  const roundId = `rul-${randomHex(8)}`;
+  const transactionId = `rul-${randomHex()}`;
+
+  // 1) Un solo bet firmado por el total apostado.
+  let bet;
+  try {
+    bet = await signedWalletCall('/api/wallet/bet', {
+      transaction_id: transactionId,
+      player_id: playerId,
+      round_id: roundId,
+      game: RULETA_GAME_ID,
+      amount: totalBetCents,
+    });
+  } catch (err) {
+    return walletBetErrorResponse(res, err, 'ruleta');
+  }
+
+  // 2) La apuesta ya salió: de acá en más cualquier falla dispara rollback.
+  let outcome;
+  try {
+    const number = RULETA_TEST_FORCE_NUMBER != null ? RULETA_TEST_FORCE_NUMBER : drawRouletteNumber();
+    outcome = evaluateRouletteBets(bets, number);
+  } catch (err) {
+    console.error('[ruleta] sorteo falló:', err);
+    try {
+      const rb = await rollbackBetWithRetry({ playerId, originalTransactionId: transactionId, prefix: 'rul-r' });
+      return ownGameError(res, 500, 'SPIN_ABORTED', 'No se pudo completar el giro. Te devolvimos la apuesta.', {
+        rolledBack: true,
+        balanceCents: rb.balanceCents,
+        betCents: totalBetCents,
+        transactionId,
+      });
+    } catch (rbErr) {
+      console.error(`[ruleta] ROLLBACK FALLÓ para ${transactionId}:`, rbErr);
+      return ownGameError(
+        res,
+        500,
+        'ROLLBACK_FAILED',
+        'No se pudo completar el giro ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+        { rolledBack: false, balanceCents: bet.balanceCents, betCents: totalBetCents, transactionId },
+      );
+    }
+  }
+
+  let balanceCents = bet.balanceCents;
+  let winTxId = null;
+
+  // 3) Si hay premio, un solo win firmado por el total ganado.
+  if (outcome.totalWinCents > 0) {
+    try {
+      if (RULETA_TEST_FAIL_WIN) {
+        throw new WalletCallError('TEST_FAIL_WIN', 'Falla simulada del win (hook de test)');
+      }
+      const win = await signedWalletCall('/api/wallet/win', {
+        transaction_id: `rul-w-${randomHex()}`,
+        player_id: playerId,
+        round_id: roundId,
+        game: RULETA_GAME_ID,
+        amount: outcome.totalWinCents,
+      });
+      balanceCents = win.balanceCents;
+      winTxId = win.transactionId;
+    } catch (err) {
+      console.error('[ruleta] wallet win falló:', err);
+      try {
+        const rb = await rollbackBetWithRetry({ playerId, originalTransactionId: transactionId, prefix: 'rul-r' });
+        return ownGameError(res, 500, 'SPIN_ABORTED', 'No se pudo acreditar el premio. Te devolvimos la apuesta.', {
+          rolledBack: true,
+          balanceCents: rb.balanceCents,
+          betCents: totalBetCents,
+          transactionId,
+        });
+      } catch (rbErr) {
+        console.error(`[ruleta] ROLLBACK FALLÓ para ${transactionId}:`, rbErr);
+        return ownGameError(
+          res,
+          500,
+          'ROLLBACK_FAILED',
+          'No se pudo acreditar el premio ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+          { rolledBack: false, balanceCents: bet.balanceCents, betCents: totalBetCents, transactionId },
+        );
+      }
+    }
+  }
+
+  // 4) Historial del giro (no afecta el resultado de plata si falla el insert).
+  try {
+    db.prepare(
+      `INSERT INTO roulette_spins
+         (player_id, number, color, total_bet, total_win, bets_json, bet_tx_id, win_tx_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      playerId,
+      outcome.number,
+      outcome.color,
+      totalBetCents,
+      outcome.totalWinCents,
+      JSON.stringify(bets),
+      transactionId,
+      winTxId,
+      nowIso(),
+    );
+  } catch (err) {
+    console.error('[ruleta] no se pudo guardar el giro en roulette_spins:', err);
+  }
+
+  return json(res, 200, {
+    number: outcome.number,
+    color: outcome.color,
+    payouts: outcome.payouts,
+    totalWinCents: outcome.totalWinCents,
+    bets,
+    betCents: totalBetCents,
+    balanceCents,
+    transactionId,
+    roundId,
+  });
+}
+
+function handleRuletaHistory(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para ver tu historial.');
+  const rows = db
+    .prepare(
+      `SELECT id, number, color, total_bet, total_win, created_at
+         FROM roulette_spins WHERE player_id = ? ORDER BY id DESC LIMIT 10`,
+    )
+    .all(user.id);
+  return json(res, 200, {
+    spins: rows.map((r) => ({
+      id: Number(r.id),
+      number: Number(r.number),
+      color: r.color,
+      totalBetCents: Number(r.total_bet),
+      totalWinCents: Number(r.total_win),
+      at: r.created_at,
+    })),
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Estáticos (con protección contra path traversal)                   */
+/* ------------------------------------------------------------------ */
+
+const MIME = {
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function serveFrom(res, pathname, prefix, rootDir, { cache = 'public, max-age=300', notFound = 'Not Found' } = {}) {
+  let rel;
+  try {
+    rel = decodeURIComponent(pathname.slice(prefix.length));
+  } catch {
+    return send(res, 400, 'Bad Request', { 'Content-Type': 'text/plain; charset=utf-8' });
+  }
+  if (rel.includes('\0')) return send(res, 400, 'Bad Request');
+
+  const base = path.resolve(rootDir);
+  const target = path.resolve(base, rel);
+  // Tiene que quedar dentro de la carpeta base sí o sí (anti path traversal).
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    return send(res, 403, 'Forbidden', { 'Content-Type': 'text/plain; charset=utf-8' });
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    return send(res, 404, notFound, { 'Content-Type': 'text/plain; charset=utf-8' });
+  }
+  if (!stat.isFile()) return send(res, 404, notFound, { 'Content-Type': 'text/plain; charset=utf-8' });
+
+  const ext = path.extname(target).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Cache-Control': cache,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  fs.createReadStream(target).pipe(res);
+}
+
+const serveStatic = (res, pathname) => serveFrom(res, pathname, '/public/', PUBLIC_DIR);
+const serveCover = (res, pathname) =>
+  serveFrom(res, pathname, '/covers/', COVERS_DIR, { cache: 'public, max-age=86400' });
+
+/* ------------------------------------------------------------------ */
+/* Backoffice: auth de admin y consultas                              */
+/* ------------------------------------------------------------------ */
+
+const homeFor = (user) => (user && user.role === 'admin' ? '/admin' : '/');
+
+// Devuelve true si puede seguir; si no, ya respondió (redirect o 403).
+function requireAdmin(res, user) {
+  if (!user) {
+    redirect(res, '/login');
+    return false;
+  }
+  if (user.role !== 'admin') {
+    html(res, 403, pageForbidden(user));
+    return false;
+  }
+  return true;
+}
+
+function adminPlayerRows() {
+  return db
+    .prepare(
+      `SELECT u.id, u.email, u.role, u.frozen, u.created_at,
+              COALESCE(w.real_cents, 0)  AS real_cents,
+              COALESCE(w.bonus_cents, 0) AS bonus_cents,
+              COALESCE((
+                SELECT SUM(l.amount_cents)
+                  FROM ledger_lines l JOIN ledger_entries e ON e.id = l.entry_id
+                 WHERE e.kind = 'bet' AND l.direction = 'debit'
+                   AND (l.account_id = 'user:' || u.id || ':real'
+                     OR l.account_id = 'user:' || u.id || ':bonus')
+              ), 0) AS wagered_cents,
+              COALESCE((
+                SELECT SUM(l.amount_cents)
+                  FROM ledger_lines l JOIN ledger_entries e ON e.id = l.entry_id
+                 WHERE e.kind = 'win' AND l.direction = 'credit'
+                   AND (l.account_id = 'user:' || u.id || ':real'
+                     OR l.account_id = 'user:' || u.id || ':bonus')
+              ), 0) AS won_cents
+         FROM users u LEFT JOIN wallets w ON w.user_id = u.id
+        ORDER BY u.id`,
+    )
+    .all();
+}
+
+function adminKpis() {
+  const counts = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN role = 'player' THEN 1 ELSE 0 END), 0) AS players_total,
+         COALESCE(SUM(CASE WHEN frozen = 1 THEN 1 ELSE 0 END), 0) AS frozen_total
+       FROM users`,
+    )
+    .get();
+  const walletSums = db
+    .prepare(
+      `SELECT COALESCE(SUM(real_cents), 0) AS real_total,
+              COALESCE(SUM(bonus_cents), 0) AS bonus_total
+         FROM wallets`,
+    )
+    .get();
+  const gt = ledger.globalTotals();
+  return {
+    playersTotal: Number(counts.players_total),
+    frozenTotal: Number(counts.frozen_total),
+    realTotalCents: Number(walletSums.real_total),
+    bonusTotalCents: Number(walletSums.bonus_total),
+    ...gt,
+  };
+}
+
+const csvCell = (value) => {
+  const s = String(value ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+};
+
+function reportsCsv(rows) {
+  const header = ['fecha', 'apuestas', 'premios', 'ggr', 'depositos', 'retiros', 'margen_pct'];
+  const lines = [header.join(',')];
+  for (const r of rows) {
+    lines.push(
+      [
+        r.date,
+        (r.betsCents / 100).toFixed(2),
+        (r.winsCents / 100).toFixed(2),
+        (r.ggrCents / 100).toFixed(2),
+        (r.depositsCents / 100).toFixed(2),
+        (r.withdrawalsCents / 100).toFixed(2),
+        r.marginPct.toFixed(2),
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Server                                                             */
+/* ------------------------------------------------------------------ */
+
+const server = http.createServer(async (req, res) => {
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    return send(res, 400, 'Bad Request');
+  }
+  const { pathname } = url;
+  const method = req.method || 'GET';
+  const user = getSessionUser(req);
+
+  try {
+    /* ---------- estáticos ---------- */
+    if (pathname.startsWith('/public/')) {
+      if (method !== 'GET' && method !== 'HEAD') return send(res, 405, 'Method Not Allowed');
+      return serveStatic(res, pathname);
+    }
+
+    if (pathname.startsWith('/covers/')) {
+      if (method !== 'GET' && method !== 'HEAD') return send(res, 405, 'Method Not Allowed');
+      return serveCover(res, pathname);
+    }
+
+    if (pathname === '/favicon.svg' || pathname === '/favicon.ico') {
+      if (method !== 'GET' && method !== 'HEAD') return send(res, 405, 'Method Not Allowed');
+      return serveFrom(res, pathname === '/favicon.svg' ? '/public/favicon.svg' : '/public/favicon.ico', '/public/', PUBLIC_DIR, {
+        cache: 'public, max-age=86400',
+      });
+    }
+
+    /* ---------- GET ---------- */
+    if (method === 'GET' || method === 'HEAD') {
+      if (pathname === '/') {
+        if (!user) return redirect(res, '/login');
+        return html(res, 200, pageLobby(user));
+      }
+
+      if (pathname === '/login') {
+        if (user) return redirect(res, homeFor(user));
+        return html(res, 200, pageLogin());
+      }
+
+      if (pathname === '/register') {
+        if (user) return redirect(res, homeFor(user));
+        return html(res, 200, pageRegister());
+      }
+
+      // Todo lo administrativo exige sesión de admin (403 si es jugador).
+      if (pathname === '/admin' || pathname.startsWith('/admin/') || pathname === '/audit') {
+        if (!requireAdmin(res, user)) return;
+      }
+
+      if (pathname === '/casino') {
+        if (!user) return redirect(res, '/login');
+        const symbol = String(url.searchParams.get('game') || '').trim();
+        const game = symbol ? GAME_BY_SYMBOL.get(symbol) : null;
+        if (!game) return redirect(res, '/');
+        return html(res, 200, pageCasino(user, game));
+      }
+
+      if (pathname === '/juego') {
+        if (!user) return redirect(res, '/login');
+        return html(res, 200, pageOwnGame(user));
+      }
+
+      if (pathname === '/crash') {
+        if (!user) return redirect(res, '/login');
+        return html(res, 200, pageCrash(user));
+      }
+
+      if (pathname === '/ruleta') {
+        if (!user) return redirect(res, '/login');
+        return html(res, 200, pageRuleta(user));
+      }
+
+      // Estado e historial de los juegos propios nuevos (JSON + sesión).
+      if (pathname === '/api/crash/stream') return handleCrashStream(req, res, user);
+      if (pathname === '/api/crash/state') return handleCrashState(req, res, user);
+      if (pathname === '/api/crash/history') return handleCrashHistory(req, res, user);
+      if (pathname === '/api/ruleta/history') return handleRuletaHistory(req, res, user);
+
+      if (pathname === '/wallet') {
+        if (!user) return redirect(res, '/login');
+        return html(
+          res,
+          200,
+          pageWallet({
+            user,
+            balances: ledger.userBalances(user.id),
+            history: ledger.history(user.id, 100),
+            totals: ledger.totals(user.id),
+            adminLog: ledger.adminActions(10, user.id),
+            flash: {
+              ok: url.searchParams.get('ok') || '',
+              err: url.searchParams.get('err') || '',
+            },
+          }),
+        );
+      }
+
+      if (pathname === '/audit') {
+        const report = ledger.audit();
+        report.entryCount = report.entries;
+        report.entries = ledger.recentEntries(30);
+        return html(res, 200, pageAudit({
+          user,
+          report,
+          verified: url.searchParams.has('verified'),
+          flash: {
+            ok: url.searchParams.get('ok') || '',
+            err: url.searchParams.get('err') || '',
+          },
+        }));
+      }
+
+      if (pathname === '/admin') {
+        return html(res, 200, pageAdminDashboard({
+          user,
+          players: adminPlayerRows(),
+          kpis: adminKpis(),
+          flash: {
+            ok: url.searchParams.get('ok') || '',
+            err: url.searchParams.get('err') || '',
+          },
+        }));
+      }
+
+      if (pathname === '/admin/reports.csv') {
+        const csv = reportsCsv(ledger.dailyReport(14));
+        return send(res, 200, csv, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="reportes-ggr.csv"',
+          'Cache-Control': 'no-store',
+        });
+      }
+
+      if (pathname === '/admin/reports') {
+        return html(res, 200, pageAdminReports({ user, rows: ledger.dailyReport(14) }));
+      }
+
+      const adminUserMatch = /^\/admin\/user\/(\d+)$/.exec(pathname);
+      if (adminUserMatch) {
+        const targetId = Number(adminUserMatch[1]);
+        const target = db
+          .prepare('SELECT id, email, role, frozen, created_at FROM users WHERE id = ?')
+          .get(targetId);
+        if (!target) return html(res, 404, pageNotFound());
+        return html(res, 200, pageAdminUser({
+          user,
+          target,
+          balances: ledger.userBalances(targetId),
+          history: ledger.history(targetId, 1000),
+          adminLog: ledger.adminActions(100, targetId),
+          totals: ledger.totals(targetId),
+          flash: {
+            ok: url.searchParams.get('ok') || '',
+            err: url.searchParams.get('err') || '',
+          },
+        }));
+      }
+
+      return html(res, 404, pageNotFound());
+    }
+
+    /* ---------- POST ---------- */
+    if (method === 'POST') {
+      // El wallet API del proveedor va primero: necesita el body crudo para
+      // verificar la firma y no usa la sesión de la cookie.
+      if (WALLET_ENDPOINTS.has(pathname)) return handleWalletApi(req, res, pathname);
+
+      // Giro del juego propio: usa la sesión del jugador y llama al wallet API
+      // por HTTP real. Va antes de readForm() porque necesita el body JSON crudo.
+      if (pathname === '/api/own-game/spin') return handleOwnGameSpin(req, res, user);
+
+      // Crash y Ruleta: mismo patrón (sesión + wallet API firmado + JSON crudo).
+      if (pathname === '/api/crash/bet') return handleCrashBet(req, res, user);
+      if (pathname === '/api/crash/cashout') return handleCrashCashout(req, res, user);
+      if (pathname === '/api/ruleta/spin') return handleRuletaSpin(req, res, user);
+
+      // Acciones de administración: solo admin autenticado.
+      if (pathname === '/admin' || pathname.startsWith('/admin/') || pathname === '/audit/verify') {
+        if (!requireAdmin(res, user)) return;
+      }
+
+      const form = await readForm(req);
+
+      if (pathname === '/register') {
+        const email = String(form.get('email') || '').trim().toLowerCase();
+        const password = String(form.get('password') || '');
+
+        if (!EMAIL_RE.test(email)) {
+          return html(res, 400, pageRegister({ error: 'Poné un email válido.', email }));
+        }
+        if (password.length < 6) {
+          return html(
+            res,
+            400,
+            pageRegister({ error: 'La contraseña necesita al menos 6 caracteres.', email }),
+          );
+        }
+        if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+          return html(res, 409, pageRegister({ error: 'Ese email ya tiene una cuenta.', email }));
+        }
+
+        const { salt, hash } = hashPassword(password);
+        const createdAt = nowIso();
+        let userId;
+        try {
+          userId = ledger.tx(() => {
+            const info = db
+              .prepare(
+                'INSERT INTO users (email, password_hash, salt, balance_cents, created_at) VALUES (?, ?, ?, ?, ?)',
+              )
+              .run(email, hash, salt, 0, createdAt);
+            const id = Number(info.lastInsertRowid);
+            // El bono de alta es un asiento del ledger, no un UPDATE de saldo.
+            grantSignupBonus(id);
+            return id;
+          });
+        } catch {
+          // Carrera contra el UNIQUE del email.
+          return html(res, 409, pageRegister({ error: 'Ese email ya tiene una cuenta.', email }));
+        }
+
+        const cookie = issueSession(userId);
+        return redirect(res, '/', { 'Set-Cookie': cookie });
+      }
+
+      if (pathname === '/login') {
+        const email = String(form.get('email') || '').trim().toLowerCase();
+        const password = String(form.get('password') || '');
+        const row = db
+          .prepare('SELECT id, email, password_hash, salt, role, frozen FROM users WHERE email = ?')
+          .get(email);
+
+        if (!row || !verifyPassword(password, row.salt, row.password_hash)) {
+          return html(
+            res,
+            401,
+            pageLogin({ error: 'Email o contraseña incorrectos.', email }),
+          );
+        }
+
+        if (Number(row.frozen) === 1) {
+          return html(
+            res,
+            401,
+            pageLogin({ error: 'Cuenta congelada, contactá a soporte.', email }),
+          );
+        }
+
+        const cookie = issueSession(row.id);
+        return redirect(res, row.role === 'admin' ? '/admin' : '/', { 'Set-Cookie': cookie });
+      }
+
+      // A partir de acá todo exige sesión.
+      if (!user) return redirect(res, '/login');
+
+      if (pathname === '/logout') {
+        const raw = parseCookies(req.headers.cookie || '')[COOKIE_NAME] || '';
+        const token = raw.slice(0, Math.max(0, raw.lastIndexOf('.')));
+        if (token) db.prepare('DELETE FROM sessions WHERE id = ?').run(token);
+        return redirect(res, '/login', { 'Set-Cookie': clearCookie });
+      }
+
+      // Los jugadores ya no pueden cargar ni retirar fichas ellos mismos.
+      if (pathname === '/wallet/deposit' || pathname === '/wallet/withdraw') {
+        if (user.role !== 'admin') {
+          return html(res, 403, pageForbidden(user));
+        }
+        return redirect(
+          res,
+          `/admin?err=${encodeURIComponent('Las cargas y retiros se gestionan desde la ficha de cada jugador.')}`,
+        );
+      }
+
+      const adminActionMatch = /^\/admin\/user\/(\d+)\/(deposit|withdraw|adjust|freeze|unfreeze)$/.exec(pathname);
+      if (adminActionMatch) {
+        const targetId = Number(adminActionMatch[1]);
+        const action = adminActionMatch[2];
+        const target = db.prepare('SELECT id, email, role, frozen FROM users WHERE id = ?').get(targetId);
+        if (!target) return html(res, 404, pageNotFound());
+
+        const backBase = `/admin/user/${targetId}`;
+        const reason = String(form.get('reason') || '').trim();
+        if (reason.length < 3) {
+          return redirect(
+            res,
+            `${backBase}?err=${encodeURIComponent('El motivo es obligatorio (mínimo 3 caracteres).')}`,
+          );
+        }
+        const adminMeta = { adminUserId: user.id, adminEmail: user.email };
+
+        try {
+          if (action === 'deposit' || action === 'withdraw' || action === 'adjust') {
+            let amountCents;
+            let targetField = 'real';
+            if (action === 'adjust') {
+              amountCents = parseSignedMoneyToCents(form.get('amount'));
+              targetField = form.get('target') === 'bonus' ? 'bonus' : 'real';
+              if (amountCents === null || amountCents === 0) {
+                return redirect(
+                  res,
+                  `${backBase}?err=${encodeURIComponent('Monto inválido: usá un número con signo como 100 o -25.50.')}`,
+                );
+              }
+            } else {
+              amountCents = parseMoneyToCents(form.get('amount'));
+              targetField = action === 'deposit' && form.get('target') === 'bonus' ? 'bonus' : 'real';
+              if (!amountCents) {
+                return redirect(
+                  res,
+                  `${backBase}?err=${encodeURIComponent('Monto inválido: usá un número como 100 o 25.50.')}`,
+                );
+              }
+            }
+
+            ledger.tx(() => {
+              if (action === 'deposit') {
+                ledger.deposit({
+                  playerId: targetId,
+                  amountCents,
+                  ref: `dep:${crypto.randomUUID()}`,
+                  note: reason,
+                  target: targetField,
+                });
+                ledger.recordAdminAction({
+                  action: 'deposit',
+                  userId: targetId,
+                  amountCents,
+                  reason,
+                  ...adminMeta,
+                });
+              } else if (action === 'withdraw') {
+                ledger.withdraw({
+                  playerId: targetId,
+                  amountCents,
+                  ref: `wd:${crypto.randomUUID()}`,
+                  note: reason,
+                });
+                ledger.recordAdminAction({
+                  action: 'withdrawal',
+                  userId: targetId,
+                  amountCents,
+                  reason,
+                  ...adminMeta,
+                });
+              } else {
+                ledger.adjustment({
+                  playerId: targetId,
+                  amountCents,
+                  ref: `adj:${crypto.randomUUID()}`,
+                  note: reason,
+                  target: targetField,
+                });
+                ledger.recordAdminAction({
+                  action: 'adjustment',
+                  userId: targetId,
+                  amountCents,
+                  reason,
+                  ...adminMeta,
+                });
+              }
+            });
+
+            const okMsg =
+              action === 'deposit'
+                ? `Cargaste ${money(amountCents)} en el saldo ${targetField === 'bonus' ? 'bono' : 'real'}.`
+                : action === 'withdraw'
+                  ? `Retiraste ${money(amountCents)} del saldo real.`
+                  : `Aplicaste un ajuste de ${signedMoney(amountCents)} en el saldo ${targetField === 'bonus' ? 'bono' : 'real'}.`;
+            return redirect(res, `${backBase}?ok=${encodeURIComponent(okMsg)}`);
+          }
+
+          if (action === 'freeze' || action === 'unfreeze') {
+            const frozen = action === 'freeze' ? 1 : 0;
+            ledger.tx(() => {
+              db.prepare('UPDATE users SET frozen = ? WHERE id = ?').run(frozen, targetId);
+              ledger.recordAdminAction({
+                action,
+                userId: targetId,
+                amountCents: null,
+                reason,
+                ...adminMeta,
+              });
+            });
+            return redirect(
+              res,
+              `${backBase}?ok=${encodeURIComponent(frozen === 1 ? 'Cuenta congelada.' : 'Cuenta descongelada.')}`,
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof WalletError ? err.message : 'No se pudo completar la operación.';
+          return redirect(res, `${backBase}?err=${encodeURIComponent(msg)}`);
+        }
+      }
+
+      if (pathname === '/audit/verify') {
+        const result = ledger.verifyIntegrity();
+        const parts = [
+          result.ok ? 'Verificación OK: todo cuadra.' : 'La verificación encontró diferencias.',
+          `Suma global: ${money(result.globalSumCents)}.`,
+          `Asientos desbalanceados: ${result.unbalancedGroups.length}.`,
+          `Usuarios con caché ≠ ledger: ${result.badUsers.length}.`,
+        ].join(' ');
+        const key = result.ok ? 'ok' : 'err';
+        return redirect(res, `/audit?verified=1&${key}=${encodeURIComponent(parts)}`);
+      }
+
+      return html(res, 404, pageNotFound());
+    }
+
+    return send(res, 405, 'Method Not Allowed', { 'Content-Type': 'text/plain; charset=utf-8' });
+  } catch (err) {
+    console.error('[error]', req.method, req.url, err);
+    if (!res.headersSent) {
+      send(res, 500, 'Error interno', { 'Content-Type': 'text/plain; charset=utf-8' });
+    } else {
+      res.end();
+    }
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Seed + arranque                                                    */
+/* ------------------------------------------------------------------ */
+
+function seed() {
+  const demoEmail = 'demo@demo.com';
+  if (!db.prepare('SELECT id FROM users WHERE email = ?').get(demoEmail)) {
+    const password = 'demo1234';
+    const { salt, hash } = hashPassword(password);
+    const createdAt = nowIso();
+    const userId = ledger.tx(() => {
+      const info = db
+        .prepare(
+          `INSERT OR IGNORE INTO users (email, password_hash, salt, balance_cents, created_at, role)
+           VALUES (?, ?, ?, ?, ?, 'player')`,
+        )
+        .run(demoEmail, hash, salt, 0, createdAt);
+      if (Number(info.changes) === 0) return null;
+      const id = Number(info.lastInsertRowid);
+      grantSignupBonus(id);
+      return id;
+    });
+    if (userId) console.log(`  Usuario de prueba creado: ${demoEmail} / ${password} (id ${userId})`);
+  }
+
+  // Admin sembrado de forma idempotente. Si ya existe, no se toca su clave.
+  const adminEmail = 'admin@demo.com';
+  const adminPassword = 'admin1234';
+  const existingAdmin = db.prepare('SELECT id, role FROM users WHERE email = ?').get(adminEmail);
+  if (!existingAdmin) {
+    const { salt, hash } = hashPassword(adminPassword);
+    const info = db
+      .prepare(
+        `INSERT OR IGNORE INTO users (email, password_hash, salt, balance_cents, created_at, role)
+         VALUES (?, ?, ?, ?, ?, 'admin')`,
+      )
+      .run(adminEmail, hash, salt, 0, nowIso());
+    if (Number(info.changes) > 0) {
+      console.log(`  Admin creado: ${adminEmail} / ${adminPassword} (id ${info.lastInsertRowid})`);
+    }
+  } else if (existingAdmin.role !== 'admin') {
+    db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(existingAdmin.id);
+  }
+}
+
+seed();
+
+server.listen(PORT, () => {
+  const addr = server.address();
+  const port = addr && typeof addr === 'object' ? addr.port : PORT;
+  listeningPort = port;
+  console.log(`Casino Demo escuchando en http://localhost:${port}`);
+  // Crash multijugador: primero recuperar rondas abiertas de una corrida
+  // anterior (void + rollback de apuestas placed) y recién después arrancar
+  // el motor global. Necesita el server ya escuchando para el wallet API.
+  (async () => {
+    try {
+      await crashRecoverOnStartup();
+    } catch (err) {
+      console.error('[crash] recuperación al arrancar falló:', err);
+    }
+    try {
+      crashEngineStart();
+      if (CRASH_BOTS > 0) console.log(`Crash multijugador: WAITING ${CRASH_MULTI_WAIT_MS} ms · CRASHED ${CRASH_MULTI_CRASHED_MS} ms · k ${CRASH_MULTI_K} · bots ${CRASH_BOTS}`);
+    } catch (err) {
+      console.error('[crash] no se pudo arrancar el motor:', err);
+    }
+  })();
+  console.log(`DB: ${DB_PATH}`);
+  console.log(`Catálogo: ${GAMES.length} juegos desde ${CATALOG_PATH}`);
+  if (GAMES.length === 0) console.warn('  Ojo: el catálogo está vacío. Revisá data/games.json.');
+  const rtpPct = (OWN_GAME.rtp * 100).toFixed(2);
+  console.log(
+    `Juego propio: ${OWN_GAME_NAME} · RTP ${rtpPct}% (objetivo ${(OWN_GAME.targetRtp * 100).toFixed(2)}%, ` +
+      `peso campana ${OWN_GAME.weights.campana}/${OWN_GAME.totalWeight}) · wallet ${walletBaseUrl()}`,
+  );
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    try {
+      crashEngineShutdown();
+    } catch {}
+    server.close(() => {
+      try {
+        db.close();
+      } catch {}
+      process.exit(0);
+    });
+    // Si quedan conexiones keep-alive abiertas, no colgar el apagado.
+    setTimeout(() => {
+      try {
+        db.close();
+      } catch {}
+      process.exit(0);
+    }, 1500).unref();
+  });
+}

@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: fapex-casino-demo
+    runtime: node
+    plan: free
+    region: virginia
+    buildCommand: echo skip-build
+    startCommand: node server.mjs
+    healthCheckPath: /login
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production

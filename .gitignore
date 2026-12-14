@@ -1,0 +1,11 @@
+# Base de datos y secretos locales (se generan solos al arrancar)
+casino.db
+casino.db-shm
+casino.db-wal
+*.secret
+
+# Logs y archivos temporales
+*.log
+_descartado/
+deploy/fapex-deploy.zip
+node_modules/

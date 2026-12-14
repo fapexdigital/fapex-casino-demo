@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Campana">
+  <defs>
+    <linearGradient id="campanaGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FEF3C7"/>
+      <stop offset=".3" stop-color="#FDE047"/>
+      <stop offset=".65" stop-color="#F5C451"/>
+      <stop offset="1" stop-color="#B45309"/>
+    </linearGradient>
+    <radialGradient id="campanaKnob" cx="35%" cy="30%" r="80%">
+      <stop offset="0" stop-color="#FEF9C3"/>
+      <stop offset="1" stop-color="#D97706"/>
+    </radialGradient>
+  </defs>
+  <circle cx="48" cy="11" r="6.5" fill="url(#campanaKnob)"/>
+  <path d="M48 16C31 16 25 33 25 48C25 60 19 66 13 73L83 73C77 66 71 60 71 48C71 33 65 16 48 16Z" fill="url(#campanaGold)"/>
+  <path d="M33 44C33 34 38 25 46 22" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" opacity=".55"/>
+  <rect x="11" y="70" width="74" height="9" rx="4.5" fill="#FDE68A"/>
+  <rect x="11" y="70" width="74" height="9" rx="4.5" fill="none" stroke="#B45309" stroke-width="1.5" opacity=".5"/>
+  <circle cx="48" cy="83" r="8" fill="#B45309"/>
+  <circle cx="45" cy="80" r="2.6" fill="#FDE68A" opacity=".7"/>
+  <path d="M76 24l2.2 5 5 2.2-5 2.2-2.2 5-2.2-5-5-2.2 5-2.2z" fill="#FEF08A"/>
+  <path d="M15 30l1.5 3.4 3.4 1.5-3.4 1.5L15 39.8l-1.5-3.4-3.4-1.5 3.4-1.5z" fill="#FDE68A" opacity=".8"/>
+</svg>

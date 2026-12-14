@@ -1,0 +1,42 @@
+[Unit]
+Description=Fapex Digital - Casino Demo (Node 26, proceso unico)
+Documentation=file:///opt/fapex/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fapex
+Group=fapex
+WorkingDirectory=/opt/fapex
+
+# El server lee PORT (default 3000) y hace listen(PORT) sin host: escucha en
+# todas las interfaces (0.0.0.0 / ::). El acceso publico va por Caddy (80/443)
+# -> 127.0.0.1:3000, o directo a http://IP:3000 si se abre ese puerto.
+Environment=NODE_ENV=production
+Environment=PORT=3000
+
+# install.sh reemplaza esta linea por la ruta real de Node 26 (normalmente
+# /usr/local/bin/node). Si editas la unidad a mano, usa una ruta absoluta.
+ExecStart=/usr/local/bin/node server.mjs
+
+# Un solo proceso: motor de ronda Crash + SSE + SQLite. No usar cluster.
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+# Logs a journald:  journalctl -u fapex -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fapex
+
+# Endurecimiento basico compatible con la app (escribe DB y secretos en /opt/fapex)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/fapex
+
+[Install]
+WantedBy=multi-user.target

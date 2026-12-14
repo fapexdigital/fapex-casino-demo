@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Limón">
+  <defs>
+    <radialGradient id="limonA" cx="36%" cy="30%" r="80%">
+      <stop offset="0" stop-color="#FEF9C3"/>
+      <stop offset=".45" stop-color="#FDE047"/>
+      <stop offset="1" stop-color="#CA8A04"/>
+    </radialGradient>
+  </defs>
+  <path d="M62 30C68 16 82 12 90 14C88 26 80 36 66 38Z" fill="#22C55E"/>
+  <path d="M66 32C74 26 82 20 87 16" fill="none" stroke="#86EFAC" stroke-width="2" stroke-linecap="round"/>
+  <path d="M50 24C54 20 60 22 60 28" fill="none" stroke="#A16207" stroke-width="4" stroke-linecap="round"/>
+  <ellipse cx="46" cy="55" rx="36" ry="26" fill="url(#limonA)" transform="rotate(-16 46 55)"/>
+  <path d="M12 62C8 60 7 56 10 53" fill="none" stroke="#FDE047" stroke-width="5" stroke-linecap="round"/>
+  <path d="M80 36C84 38 86 42 84 46" fill="none" stroke="#FDE047" stroke-width="5" stroke-linecap="round"/>
+  <ellipse cx="34" cy="42" rx="10" ry="5" fill="#fff" opacity=".5" transform="rotate(-24 34 42)"/>
+  <g fill="#A16207" opacity=".35">
+    <circle cx="52" cy="60" r="1.4"/><circle cx="62" cy="52" r="1.4"/><circle cx="42" cy="66" r="1.4"/>
+    <circle cx="68" cy="62" r="1.4"/><circle cx="30" cy="58" r="1.4"/><circle cx="56" cy="70" r="1.4"/>
+  </g>
+</svg>

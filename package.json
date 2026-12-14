@@ -1,0 +1,13 @@
+{
+  "name": "fapex-casino-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fapex Digital - demo de casino con wallet propio (ledger de doble entrada), juegos propios y Crash multijugador.",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/"
+  }
+}
