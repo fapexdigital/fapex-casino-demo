@@ -3949,21 +3949,46 @@ function pageRuleta(user) {
     if (idx < 0) idx = 0;
     // Ángulos medidos en sentido horario desde las 12. El casillero idx se
     // dibuja centrado en idx * STEP; la rueda lo gira wheelRotation y la
-    // órbita ubica la pelotita en ballRotation. Para que la pelotita caiga
-    // en el centro del casillero ganador:
-    //   idx * STEP + wheelRotation ≡ ballRotation (mod 360)
-    // La pelotita hace 7 vueltas antihorarias y frena siempre en las 12
-    // (ballTarget = 0), así que la rueda compensa con -idx * STEP.
-    var ballTarget = 0;
+    // órbita ubica la pelotita en ballRotation (el punto de la órbita que
+    // nace arriba). Queremos que la pelotita frene en un ángulo aleatorio
+    // ballRestDeg y que el casillero ganador quede justo debajo:
+    //   idx * STEP + wheelRotation ≡ ballRestDeg (mod 360)
+    var ballRestDeg = Math.random() * 360;
+    var orbitTurns = 6 + Math.floor(Math.random() * 4); // 6..9 antihorarias
+    var wheelTurns = 2 + Math.floor(Math.random() * 3); // 2..4 horarias
     var currentBall = ((ballRotation % 360) + 360) % 360;
-    var ballDelta = ((currentBall - ballTarget) % 360 + 360) % 360;
-    ballRotation -= 360 * 7 + ballDelta;
-    if (orbitEl) orbitEl.style.transform = 'rotate(' + ballRotation.toFixed(2) + 'deg)';
-    var targetMod = (((ballTarget - idx * STEP) % 360) + 360) % 360;
-    var currentMod = ((wheelRotation % 360) + 360) % 360;
-    var delta = (((targetMod - currentMod) % 360) + 360) % 360;
-    wheelRotation += 360 * 5 + delta;
-    if (wheelEl) wheelEl.style.transform = 'rotate(' + wheelRotation.toFixed(2) + 'deg)';
+    var ballDelta = (((currentBall - ballRestDeg) % 360) + 360) % 360;
+    var targetBall = ballRotation - (orbitTurns * 360 + ballDelta);
+    var targetWheelMod = (((ballRestDeg - idx * STEP) % 360) + 360) % 360;
+    var currentWheelMod = ((wheelRotation % 360) + 360) % 360;
+    var wheelDelta = (((targetWheelMod - currentWheelMod) % 360) + 360) % 360;
+    var targetWheel = wheelRotation + (wheelTurns * 360 + wheelDelta);
+
+    var fromWheel = wheelRotation;
+    var fromBall = ballRotation;
+    wheelRotation = targetWheel;
+    ballRotation = targetBall;
+
+    return new Promise(function (resolve) {
+      var startTs = null;
+      function frame(ts) {
+        if (startTs === null) startTs = ts;
+        var t = Math.min(1, (ts - startTs) / SPIN_MS);
+        var eased = 1 - Math.pow(1 - t, 4);
+        var w = fromWheel + (targetWheel - fromWheel) * eased;
+        var b = fromBall + (targetBall - fromBall) * eased;
+        if (wheelEl) wheelEl.style.transform = 'rotate(' + w.toFixed(3) + 'deg)';
+        if (orbitEl) orbitEl.style.transform = 'rotate(' + b.toFixed(3) + 'deg)';
+        if (t < 1) {
+          requestAnimationFrame(frame);
+        } else {
+          if (wheelEl) wheelEl.style.transform = 'rotate(' + targetWheel.toFixed(3) + 'deg)';
+          if (orbitEl) orbitEl.style.transform = 'rotate(' + targetBall.toFixed(3) + 'deg)';
+          resolve();
+        }
+      }
+      requestAnimationFrame(frame);
+    });
   }
 
   /* ---------- Apuestas ---------- */
@@ -4156,8 +4181,7 @@ function pageRuleta(user) {
     // número que el servidor sorteó (el cliente no decide nada).
     resultEl.classList.remove('is-win');
     resultEl.textContent = 'Girando…';
-    animateWheel(payload.number);
-    await delay(SPIN_MS);
+    await animateWheel(payload.number);
 
     setSpinning(false);
     setBalance(payload.balanceCents);

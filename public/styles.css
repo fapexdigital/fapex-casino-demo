@@ -6749,7 +6749,6 @@ main.wrap:has(.crash-shell) {
   height: 100%;
   transform-origin: 50% 50%;
   filter: drop-shadow(0 18px 26px rgba(0, 0, 0, 0.6));
-  transition: transform 2600ms cubic-bezier(0.14, 0.72, 0.16, 1);
 }
 
 .rlt-wheel .rlt-sector.is-winning {
@@ -6769,6 +6768,7 @@ main.wrap:has(.crash-shell) {
   border-right: 9px solid transparent;
   border-top: 16px solid var(--gold);
   filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
+  opacity: 0.28;
 }
 
 .rlt-wheel-orbit {
@@ -6776,12 +6776,11 @@ main.wrap:has(.crash-shell) {
   inset: 0;
   z-index: 3;
   pointer-events: none;
-  transition: transform 2600ms cubic-bezier(0.2, 0.6, 0.18, 1);
 }
 
 .rlt-ball {
   position: absolute;
-  top: 7.8%;
+  top: 6.4%;
   left: 50%;
   width: 12px;
   height: 12px;
