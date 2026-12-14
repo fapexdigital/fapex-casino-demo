@@ -7964,7 +7964,12 @@ function serveFrom(res, pathname, prefix, rootDir, { cache = 'public, max-age=30
   fs.createReadStream(target).pipe(res);
 }
 
-const serveStatic = (res, pathname) => serveFrom(res, pathname, '/public/', PUBLIC_DIR);
+// CSS y JS sin caché: así un cambio de estilos o de scripts se ve al instante
+// y el navegador no mezcla CSS viejo con HTML nuevo después de un deploy.
+const serveStatic = (res, pathname) =>
+  /\.(?:css|js)$/i.test(pathname)
+    ? serveFrom(res, pathname, '/public/', PUBLIC_DIR, { cache: 'no-cache' })
+    : serveFrom(res, pathname, '/public/', PUBLIC_DIR);
 const serveCover = (res, pathname) =>
   serveFrom(res, pathname, '/covers/', COVERS_DIR, { cache: 'public, max-age=86400' });
 
