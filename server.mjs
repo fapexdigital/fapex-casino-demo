@@ -42,6 +42,8 @@ import {
   MAX_CHIP_CENTS as RULETA_MAX_CHIP,
   MAX_BETS as RULETA_MAX_BETS,
   BET_TYPES as RULETA_BET_TYPES,
+  CALL_BET_TYPES as RULETA_CALL_TYPES,
+  CALL_BET_DEFS as RULETA_CALL_DEFS,
   WHEEL_ORDER as RULETA_WHEEL_ORDER,
   RED_NUMBERS as RULETA_RED_NUMBERS,
   colorOf as rouletteColorOf,
@@ -427,6 +429,7 @@ const ICON_PATHS = {
   chart: '<path d="M4 4v16h16"/><path d="M8 16v-5M12.5 16V8M17 16v-3"/>',
   download: '<path d="M12 4v11"/><path d="m7.5 11 4.5 4.5 4.5-4.5"/><path d="M5 20h14"/>',
   refresh: '<path d="M20 11a8 8 0 0 0-14.5-4.5L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.5 4.5L20 16"/><path d="M20 20v-4h-4"/>',
+  repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
   freeze: '<path d="M12 2v20M4 6l16 12M20 6 4 18"/><path d="m9 4 3 3 3-3M9 20l3-3 3 3"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
@@ -569,7 +572,7 @@ function layout({ title, user, body, bare = false, active = '' }) {
   <meta name="theme-color" content="#0A0E17" />
   <title>${esc(title)} · ${esc(BRAND.name)} — ${esc(BRAND.tagline)}</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/public/styles.css" />
+  <link rel="stylesheet" href="/public/styles.css?v=6" />
 </head>
 <body${bare ? ' class="is-bare"' : ''}>
   <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -3622,12 +3625,25 @@ function pageCrash(user) {
 
 function pageRuleta(user) {
   const cfgJson = JSON.stringify({
+    playerId: user.id,
     minChip: RULETA_MIN_CHIP,
     maxChip: RULETA_MAX_CHIP,
     maxBets: RULETA_MAX_BETS,
   }).replaceAll('<', '\\u003c');
   const wheelJson = JSON.stringify(RULETA_WHEEL_ORDER).replaceAll('<', '\\u003c');
   const redsJson = JSON.stringify(RULETA_RED_NUMBERS).replaceAll('<', '\\u003c');
+  const callDefsJson = JSON.stringify(RULETA_CALL_DEFS).replaceAll('<', '\\u003c');
+  const callTypesJson = JSON.stringify(RULETA_CALL_TYPES).replaceAll('<', '\\u003c');
+  const callStaticBtns = [
+    ['voisins', 'Vecinos del 0'],
+    ['tiers', 'Tercios'],
+    ['orphelins', 'Huérfanos'],
+    ['jeu_zero', 'Juego del 0'],
+  ]
+    .map(([key, label]) => `<button type="button" class="rlt-call-btn" data-call="${key}"><span>${label}</span> <em>${RULETA_CALL_DEFS[key].chips} fichas</em></button>`)
+    .join('');
+  const centerOptions = Array.from({ length: 37 }, (_, n) => `<option value="${n}">${n}</option>`).join('');
+  const digitOptions = Array.from({ length: 10 }, (_, d) => `<option value="${d}">${d}</option>`).join('');
   const rtpPct = `${(RULETA_RTP * 100).toFixed(2).replace('.', ',')} %`;
   const chipMoney = (cents) => `$${(cents / 100).toFixed(2).replace('.', ',')}`;
 
@@ -3741,6 +3757,7 @@ function pageRuleta(user) {
           <span class="own-result-label">${icon('trophy')} Último resultado</span>
           <div class="rlt-result-ball" id="rlt-result-ball" data-color="none" aria-live="polite">—</div>
           <div class="own-result" id="rlt-result" role="status" aria-live="polite">Elegí tus fichas y girá.</div>
+          <div class="rlt-breakdown" id="rlt-result-breakdown" hidden></div>
           <div class="rlt-totals">
             <div class="rlt-total"><span>Total apostado</span><strong id="rlt-total-bet" class="num">$0,00</strong></div>
             <div class="rlt-total"><span>Último premio</span><strong id="rlt-last-win" class="num">$0,00</strong></div>
@@ -3756,9 +3773,35 @@ function pageRuleta(user) {
         </div>
         <div class="rlt-actions">
           <button class="btn btn-primary btn-spin" id="rlt-spin" type="submit">GIRAR</button>
+          <button class="btn btn-ghost rlt-repeat" id="rlt-repeat" type="button" disabled title="Vuelve a colocar las fichas de tu última apuesta">${icon('repeat')} Repetir apuesta</button>
           <button class="btn btn-ghost rlt-clear" id="rlt-clear" type="button">${icon('refresh')} Limpiar apuestas</button>
         </div>
       </form>
+
+      <div class="rlt-calls" id="rlt-calls">
+        <div class="rlt-calls-head">
+          <span class="filter-label">Jugadas</span>
+          <span class="muted small">Jugadas anunciadas · se agregan con la ficha seleccionada como unidad</span>
+        </div>
+        <div class="rlt-call-btns" id="rlt-call-btns">
+          ${callStaticBtns}
+          <span class="rlt-call-pair">
+            <select class="rlt-call-select" id="rlt-call-center" aria-label="Número centro para Vecinos">${centerOptions}</select>
+            <button type="button" class="rlt-call-btn" id="rlt-call-neighbors" data-call="neighbors"><span>Vecinos de 0</span> <em>5 fichas</em></button>
+          </span>
+          <span class="rlt-call-pair">
+            <select class="rlt-call-select" id="rlt-call-digit" aria-label="Dígito para Final">${digitOptions}</select>
+            <button type="button" class="rlt-call-btn" id="rlt-call-final" data-call="final"><span>Final 0</span> <em>4 fichas</em></button>
+          </span>
+        </div>
+        <p class="rlt-call-desc" id="rlt-call-desc">Pasá el mouse o tocá una jugada para ver los números que cubre y su composición.</p>
+        <div class="rlt-calls-active-wrap">
+          <div class="filter-label">Jugadas activas</div>
+          <ul class="rlt-calls-active" id="rlt-calls-active">
+            <li class="muted small own-history-empty">Todavía no agregaste jugadas anunciadas.</li>
+          </ul>
+        </div>
+      </div>
 
       <div class="rlt-scroll">
         <div class="rlt-board" id="rlt-board" aria-label="Mesa de apuestas de ruleta europea">
@@ -3812,6 +3855,8 @@ function pageRuleta(user) {
   var CFG = ${cfgJson};
   var WHEEL_ORDER = ${wheelJson};
   var REDS = ${redsJson};
+  var CALL_STATIC = ${callDefsJson};
+  var CALL_TYPES = ${callTypesJson};
   var STEP = 360 / WHEEL_ORDER.length;
   var SPIN_MS = 2600;
 
@@ -3819,9 +3864,11 @@ function pageRuleta(user) {
   var form = document.getElementById('rlt-form');
   var spinBtn = document.getElementById('rlt-spin');
   var clearBtn = document.getElementById('rlt-clear');
+  var repeatBtn = document.getElementById('rlt-repeat');
   var errorEl = document.getElementById('rlt-error');
   var resultEl = document.getElementById('rlt-result');
   var resultBall = document.getElementById('rlt-result-ball');
+  var breakdownEl = document.getElementById('rlt-result-breakdown');
   var totalBetEl = document.getElementById('rlt-total-bet');
   var lastWinEl = document.getElementById('rlt-last-win');
   var historyEl = document.getElementById('rlt-history');
@@ -3829,17 +3876,109 @@ function pageRuleta(user) {
   var wheelEl = document.getElementById('rlt-wheel');
   var orbitEl = document.getElementById('rlt-wheel-orbit');
   var chipEls = Array.prototype.slice.call(document.querySelectorAll('.rlt-chip-btn'));
+  var callBtns = Array.prototype.slice.call(document.querySelectorAll('.rlt-call-btn'));
+  var callDescEl = document.getElementById('rlt-call-desc');
+  var callsActiveEl = document.getElementById('rlt-calls-active');
+  var callCenterSel = document.getElementById('rlt-call-center');
+  var callDigitSel = document.getElementById('rlt-call-digit');
+  var callSelects = [callCenterSel, callDigitSel].filter(Boolean);
   var balanceEls = [
     document.getElementById('game-balance'),
     document.querySelector('.topbar .balance-pill strong')
   ].filter(Boolean);
 
   var chipCents = 10;
+  var balanceCents = NaN;
+  if (balanceEls.length && balanceEls[0].dataset.balanceCents !== undefined) {
+    balanceCents = Number(balanceEls[0].dataset.balanceCents);
+  }
   var bets = []; // { type, value?, amountCents } — una entrada por ficha puesta
   var spinning = false;
   var history = [];
   var wheelRotation = 0;
   var ballRotation = 0;
+
+  /* ---------- Última apuesta (memoria + sessionStorage por jugador) ---------- */
+
+  var STORAGE_KEY = 'fapex.ruleta.lastBet.' + String(CFG.playerId);
+  var BET_TYPES = ['straight', 'red', 'black', 'even', 'odd', 'low', 'high', 'dozen', 'column'];
+  var VALUE_TYPES = ['straight', 'dozen', 'column'];
+
+  function normalizeBetList(raw) {
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > CFG.maxBets) return null;
+    var out = [];
+    var total = 0;
+    for (var i = 0; i < raw.length; i++) {
+      var item = raw[i];
+      if (!item || typeof item !== 'object') return null;
+      var type = item.type;
+      var amount = item.amountCents;
+      if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < CFG.minChip || amount > CFG.maxChip) return null;
+      if (type === 'call') {
+        if (CALL_TYPES.indexOf(item.value) === -1) return null;
+        var call = { type: 'call', value: item.value, amountCents: amount };
+        if (item.value === 'neighbors') {
+          if (!Number.isInteger(item.center) || item.center < 0 || item.center > 36) return null;
+          call.center = item.center;
+        } else if (item.value === 'final') {
+          if (!Number.isInteger(item.digit) || item.digit < 0 || item.digit > 9) return null;
+          call.digit = item.digit;
+        }
+        var callCost = callChipCount(call) * amount;
+        if (!callCost) return null;
+        total += callCost;
+        out.push(call);
+        continue;
+      }
+      if (BET_TYPES.indexOf(type) === -1) return null;
+      var bet = { type: type, amountCents: amount };
+      if (VALUE_TYPES.indexOf(type) !== -1) {
+        var value = item.value;
+        if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+        if (type === 'straight' && (value < 0 || value > 36)) return null;
+        if (type === 'dozen' || type === 'column') {
+          if (value < 1 || value > 3) return null;
+        }
+        bet.value = value;
+      }
+      total += amount;
+      out.push(bet);
+    }
+    if (total > CFG.maxBets * CFG.maxChip) return null;
+    return out;
+  }
+
+  function loadLastBet() {
+    try {
+      var raw = window.sessionStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        var clean = normalizeBetList(JSON.parse(raw));
+        if (clean) return clean;
+      }
+    } catch (e) { /* sessionStorage no disponible: queda solo en memoria */ }
+    return null;
+  }
+
+  function saveLastBet(list) {
+    var clean = normalizeBetList(list);
+    lastBet = clean;
+    try {
+      if (clean) window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+      else window.sessionStorage.removeItem(STORAGE_KEY);
+    } catch (e) { /* queda en memoria */ }
+  }
+
+  function cloneBetList(list) {
+    return list.map(function (b) {
+      var copy = { type: b.type, amountCents: b.amountCents };
+      if (b.value !== undefined) copy.value = b.value;
+      if (b.center !== undefined) copy.center = b.center;
+      if (b.digit !== undefined) copy.digit = b.digit;
+      return copy;
+    });
+  }
+
+  var lastBet = loadLastBet();
 
   var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
   function money(cents) { return moneyFmt.format(cents / 100); }
@@ -3850,6 +3989,7 @@ function pageRuleta(user) {
   function delay(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
 
   function setBalance(cents) {
+    balanceCents = cents;
     for (var i = 0; i < balanceEls.length; i++) {
       balanceEls[i].textContent = money(cents);
       if (balanceEls[i].dataset.balanceCents !== undefined) {
@@ -3944,58 +4084,312 @@ function pageRuleta(user) {
     wheelEl.appendChild(svgEl('circle', { cx: 220, cy: 220, r: 202, fill: 'none', stroke: 'rgba(255, 255, 255, 0.1)', 'stroke-width': 1.5 }));
   }
 
-  function animateWheel(number) {
-    var idx = WHEEL_ORDER.indexOf(number);
-    if (idx < 0) idx = 0;
-    // Ángulos medidos en sentido horario desde las 12. El casillero idx se
-    // dibuja centrado en idx * STEP; la rueda lo gira wheelRotation y la
-    // órbita ubica la pelotita en ballRotation (el punto de la órbita que
-    // nace arriba). Queremos que la pelotita frene en un ángulo aleatorio
-    // ballRestDeg y que el casillero ganador quede justo debajo:
-    //   idx * STEP + wheelRotation ≡ ballRestDeg (mod 360)
+  function applyRotations(w, b) {
+    wheelRotation = w;
+    ballRotation = b;
+    if (wheelEl) wheelEl.style.transform = 'rotate(' + w.toFixed(3) + 'deg)';
+    if (orbitEl) orbitEl.style.transform = 'rotate(' + b.toFixed(3) + 'deg)';
+  }
+
+  // Hermite cúbico: arranca en p0 con velocidad v0 y frena en p1 con velocidad 0.
+  function hermiteRotation(p0, v0, p1, duration, u) {
+    var u2 = u * u;
+    var u3 = u2 * u;
+    var h00 = 2 * u3 - 3 * u2 + 1;
+    var h10 = u3 - 2 * u2 + u;
+    var h01 = -2 * u3 + 3 * u2;
+    return h00 * p0 + h10 * duration * v0 + h01 * p1;
+  }
+
+  function startSpinAnimation() {
+    var phase = 'spin';
+    var startTs = null;
+    var lastTs = null;
+    var rafId = null;
+    var resolveDone;
+    var done = new Promise(function (resolve) { resolveDone = resolve; });
+    // La pelotita gira antihoraria (6-9 vueltas) y la rueda horaria (2-4).
+    // Las velocidades (grados/segundo) se eligen acordes para empalmar sin
+    // saltos con el frenado.
+    var spinSeconds = SPIN_MS / 1000;
+    var wheelSpeed = ((2 + Math.random() * 1.2) * 360 * 3) / spinSeconds;
+    var ballSpeed = -((6 + Math.random() * 1.5) * 360 * 3) / spinSeconds;
     var ballRestDeg = Math.random() * 360;
-    var orbitTurns = 6 + Math.floor(Math.random() * 4); // 6..9 antihorarias
-    var wheelTurns = 2 + Math.floor(Math.random() * 3); // 2..4 horarias
-    var currentBall = ((ballRotation % 360) + 360) % 360;
-    var ballDelta = (((currentBall - ballRestDeg) % 360) + 360) % 360;
-    var targetBall = ballRotation - (orbitTurns * 360 + ballDelta);
-    var targetWheelMod = (((ballRestDeg - idx * STEP) % 360) + 360) % 360;
-    var currentWheelMod = ((wheelRotation % 360) + 360) % 360;
-    var wheelDelta = (((targetWheelMod - currentWheelMod) % 360) + 360) % 360;
-    var targetWheel = wheelRotation + (wheelTurns * 360 + wheelDelta);
+    var settle = null;
 
-    var fromWheel = wheelRotation;
-    var fromBall = ballRotation;
-    wheelRotation = targetWheel;
-    ballRotation = targetBall;
-
-    return new Promise(function (resolve) {
-      var startTs = null;
-      function frame(ts) {
-        if (startTs === null) startTs = ts;
-        var t = Math.min(1, (ts - startTs) / SPIN_MS);
-        var eased = 1 - Math.pow(1 - t, 4);
-        var w = fromWheel + (targetWheel - fromWheel) * eased;
-        var b = fromBall + (targetBall - fromBall) * eased;
-        if (wheelEl) wheelEl.style.transform = 'rotate(' + w.toFixed(3) + 'deg)';
-        if (orbitEl) orbitEl.style.transform = 'rotate(' + b.toFixed(3) + 'deg)';
-        if (t < 1) {
-          requestAnimationFrame(frame);
+    function frame(ts) {
+      if (phase === 'cancelled' || phase === 'done') return;
+      if (phase === 'spin') {
+        if (startTs === null) { startTs = ts; lastTs = ts; }
+        var dt = Math.max(0, (ts - lastTs) / 1000);
+        lastTs = ts;
+        applyRotations(wheelRotation + wheelSpeed * dt, ballRotation + ballSpeed * dt);
+        rafId = requestAnimationFrame(frame);
+        return;
+      }
+      if (phase === 'settle') {
+        var u = Math.min(1, Math.max(0, (ts - settle.startTs) / 1000 / settle.duration));
+        if (u < 1) {
+          var w = hermiteRotation(settle.wheelFrom, wheelSpeed, settle.wheelTo, settle.duration, u);
+          var b = hermiteRotation(settle.ballFrom, ballSpeed, settle.ballTo, settle.duration, u);
+          applyRotations(w, b);
+          rafId = requestAnimationFrame(frame);
         } else {
-          if (wheelEl) wheelEl.style.transform = 'rotate(' + targetWheel.toFixed(3) + 'deg)';
-          if (orbitEl) orbitEl.style.transform = 'rotate(' + targetBall.toFixed(3) + 'deg)';
-          resolve();
+          applyRotations(settle.wheelTo, settle.ballTo);
+          phase = 'done';
+          resolveDone();
         }
       }
-      requestAnimationFrame(frame);
+    }
+    rafId = requestAnimationFrame(frame);
+
+    return {
+      done: done,
+      cancel: function () {
+        if (phase === 'done' || phase === 'cancelled') return;
+        phase = 'cancelled';
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        resolveDone();
+      },
+      settleTo: function (number) {
+        if (phase !== 'spin') return;
+        var idx = WHEEL_ORDER.indexOf(number);
+        if (idx < 0) idx = 0;
+        var elapsedMs = startTs === null ? 0 : Math.max(0, performance.now() - startTs);
+        var durationMs = Math.max(700, SPIN_MS - elapsedMs);
+        var duration = durationMs / 1000;
+        var curWheel = wheelRotation;
+        var curBall = ballRotation;
+        // Ángulos en sentido horario desde las 12. El casillero idx se dibuja
+        // centrado en idx * STEP; la órbita ubica la pelotita en ballRotation.
+        // Pelotita: sigue antihoraria hasta ballRestDeg (mod 360).
+        var ballDelta = -((((curBall - ballRestDeg) % 360) + 360) % 360);
+        var ballMin = Math.abs(ballSpeed) * duration / 3;
+        var ballExtraTurns = Math.max(0, Math.ceil((ballMin - Math.abs(ballDelta)) / 360));
+        var targetBall = curBall + ballDelta - ballExtraTurns * 360;
+        // Rueda: el casillero ganador queda centrado bajo la pelotita:
+        //   idx * STEP + wheelRotation ≡ ballRestDeg (mod 360)
+        var targetWheelMod = (((ballRestDeg - idx * STEP) % 360) + 360) % 360;
+        var curWheelMod = ((curWheel % 360) + 360) % 360;
+        var wheelDelta = (((targetWheelMod - curWheelMod) % 360) + 360) % 360;
+        var wheelMin = Math.abs(wheelSpeed) * duration / 3;
+        var wheelExtraTurns = Math.max(0, Math.ceil((wheelMin - wheelDelta) / 360));
+        var targetWheel = curWheel + wheelDelta + wheelExtraTurns * 360;
+
+        settle = {
+          startTs: performance.now(),
+          duration: duration,
+          wheelFrom: curWheel,
+          wheelTo: targetWheel,
+          ballFrom: curBall,
+          ballTo: targetBall
+        };
+        phase = 'settle';
+      }
+    };
+  }
+
+  /* ---------- Jugadas anunciadas (call bets) ---------- */
+
+  function callComponents(b) {
+    if (!b || b.type !== 'call') return [];
+    if (b.value === 'neighbors') {
+      if (!Number.isInteger(b.center) || b.center < 0 || b.center > 36) return [];
+      var idx = WHEEL_ORDER.indexOf(b.center);
+      var out = [];
+      for (var k = -2; k <= 2; k++) {
+        var n = WHEEL_ORDER[(idx + k + WHEEL_ORDER.length) % WHEEL_ORDER.length];
+        out.push({ kind: 'straight', label: 'Pleno ' + n, numbers: [n], chips: 1, odds: '35:1', multiplier: 36 });
+      }
+      return out;
+    }
+    if (b.value === 'final') {
+      if (!Number.isInteger(b.digit) || b.digit < 0 || b.digit > 9) return [];
+      var out2 = [];
+      for (var n2 = 0; n2 <= 36; n2++) {
+        if (n2 % 10 === b.digit) out2.push({ kind: 'straight', label: 'Pleno ' + n2, numbers: [n2], chips: 1, odds: '35:1', multiplier: 36 });
+      }
+      return out2;
+    }
+    var def = CALL_STATIC[b.value];
+    if (!def || !def.components) return [];
+    return def.components.map(function (c) {
+      return { kind: c.kind, label: c.label, numbers: c.numbers.slice(), chips: c.chips, odds: c.odds, multiplier: c.multiplier };
     });
+  }
+
+  function callChipCount(b) {
+    var comps = callComponents(b);
+    var chips = 0;
+    for (var i = 0; i < comps.length; i++) chips += comps[i].chips;
+    return chips;
+  }
+
+  function betCostCents(b) {
+    if (b && b.type === 'call') return callChipCount(b) * b.amountCents;
+    return b.amountCents;
+  }
+
+  function callBetInfo(bet) {
+    var comps = callComponents(bet);
+    if (!comps.length) return null;
+    var seen = {};
+    var coverage = [];
+    comps.forEach(function (c) {
+      c.numbers.forEach(function (n) {
+        if (!seen[n]) { seen[n] = true; coverage.push(n); }
+      });
+    });
+    coverage.sort(function (a, b) { return a - b; });
+    var name = bet.value === 'neighbors'
+      ? 'Vecinos de ' + bet.center
+      : bet.value === 'final'
+        ? 'Final ' + bet.digit
+        : (CALL_STATIC[bet.value] ? CALL_STATIC[bet.value].name : bet.value);
+    var groups = [];
+    var groupMap = {};
+    comps.forEach(function (c) {
+      var gk = c.kind === 'straight' ? 'pleno' : c.kind;
+      if (!groupMap[gk]) { groupMap[gk] = []; groups.push(gk); }
+      groupMap[gk].push(c);
+    });
+    var parts = [];
+    groups.forEach(function (gk) {
+      var list = groupMap[gk];
+      var first = list[0];
+      if (gk === 'pleno') {
+        var nums = list.map(function (c) { return c.numbers[0]; });
+        parts.push(list.length === 1 ? 'Pleno ' + nums[0] + ' (35:1)' : list.length + ' plenos (35:1): ' + nums.join(', '));
+      } else if (gk === 'split') {
+        var pairs = list.map(function (c) { return c.numbers.join('-'); });
+        parts.push(list.length === 1 ? 'Caballo ' + pairs[0] + ' (17:1)' : list.length + ' caballos (17:1): ' + pairs.join(', '));
+      } else if (gk === 'trio') {
+        parts.push(first.chips + '× Trío ' + first.numbers.join('-') + ' (11:1)');
+      } else if (gk === 'corner') {
+        parts.push(first.chips + '× Esquina ' + first.numbers.join('-') + ' (8:1)');
+      } else {
+        parts.push(list.length + '× ' + first.label + ' (' + first.odds + ')');
+      }
+    });
+    var composition = parts.join(' + ');
+    var chipTotal = 0;
+    comps.forEach(function (c) { chipTotal += c.chips; });
+    return {
+      name: name,
+      chips: chipTotal,
+      coverage: coverage,
+      composition: composition,
+      description: name + ' · ' + chipTotal + ' fichas · cubre ' + coverage.length + ' números (' + coverage.join(', ') + ') · ' + composition
+    };
+  }
+
+  function callInfoForButton(btn) {
+    var value = btn.getAttribute('data-call');
+    var bet = { type: 'call', value: value };
+    if (value === 'neighbors') bet.center = callCenterSel ? Number(callCenterSel.value) : 0;
+    if (value === 'final') bet.digit = callDigitSel ? Number(callDigitSel.value) : 0;
+    return { bet: bet, info: callBetInfo(bet) };
+  }
+
+  function updateCallButtonMeta() {
+    callBtns.forEach(function (btn) {
+      var res = callInfoForButton(btn);
+      if (!res.info) return;
+      btn.innerHTML = '<span>' + res.info.name + '</span> <em>' + res.info.chips + ' fichas</em>';
+      btn.title = res.info.description;
+      btn.setAttribute('aria-label', res.info.description);
+    });
+  }
+
+  function showCallDescription(btn) {
+    if (!btn || !callDescEl) return;
+    var res = callInfoForButton(btn);
+    if (res.info) callDescEl.textContent = res.info.description;
+  }
+
+  function addCallBet(value) {
+    if (spinning) return;
+    var bet = { type: 'call', value: value, amountCents: chipCents };
+    if (value === 'neighbors') bet.center = callCenterSel ? Number(callCenterSel.value) : 0;
+    if (value === 'final') bet.digit = callDigitSel ? Number(callDigitSel.value) : 0;
+    var comps = callComponents(bet);
+    if (!comps.length) {
+      showError('Jugada anunciada inválida.');
+      return;
+    }
+    if (bets.length >= CFG.maxBets) {
+      showError('Máximo ' + CFG.maxBets + ' fichas por giro. Limpiá apuestas o girÁ.');
+      return;
+    }
+    var cost = callChipCount(bet) * bet.amountCents;
+    if (isFinite(balanceCents) && totalBetCents() + cost > balanceCents) {
+      showError('Saldo insuficiente para esta apuesta.');
+      return;
+    }
+    bets.push(bet);
+    showError('');
+    renderBets();
+  }
+
+  function renderCalls() {
+    if (!callsActiveEl) return;
+    var active = [];
+    for (var i = 0; i < bets.length; i++) {
+      if (bets[i].type !== 'call') continue;
+      var info = callBetInfo(bets[i]);
+      if (info) active.push({ bet: bets[i], info: info, index: i, cost: info.chips * bets[i].amountCents });
+    }
+    callsActiveEl.innerHTML = '';
+    if (!active.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted small own-history-empty';
+      empty.textContent = 'Todavía no agregaste jugadas anunciadas.';
+      callsActiveEl.appendChild(empty);
+    } else {
+      active.forEach(function (a) {
+        var li = document.createElement('li');
+        li.className = 'rlt-call-item';
+        var main = document.createElement('span');
+        main.className = 'rlt-call-item-main';
+        var nm = document.createElement('strong');
+        nm.textContent = a.info.name;
+        var meta = document.createElement('span');
+        meta.className = 'rlt-call-item-meta';
+        meta.textContent = a.info.chips + ' fichas × ' + money(a.bet.amountCents) + ' · total ' + money(a.cost);
+        main.appendChild(nm);
+        main.appendChild(meta);
+        var rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'rlt-call-remove';
+        rm.setAttribute('data-bet-index', String(a.index));
+        rm.setAttribute('aria-label', 'Quitar ' + a.info.name);
+        rm.textContent = '×';
+        rm.disabled = spinning;
+        li.appendChild(main);
+        li.appendChild(rm);
+        callsActiveEl.appendChild(li);
+      });
+    }
+    var covered = {};
+    active.forEach(function (a) {
+      callComponents(a.bet).forEach(function (c) {
+        c.numbers.forEach(function (n) { covered[n] = true; });
+      });
+    });
+    if (board) {
+      var numCells = board.querySelectorAll('[data-bet-type="straight"]');
+      for (var j = 0; j < numCells.length; j++) {
+        var num = Number(numCells[j].dataset.betValue);
+        numCells[j].classList.toggle('is-call-covered', !!covered[num]);
+      }
+    }
   }
 
   /* ---------- Apuestas ---------- */
 
   function totalBetCents() {
     var t = 0;
-    for (var i = 0; i < bets.length; i++) t += bets[i].amountCents;
+    for (var i = 0; i < bets.length; i++) t += betCostCents(bets[i]);
     return t;
   }
 
@@ -4004,6 +4398,7 @@ function pageRuleta(user) {
     var totals = {};
     for (var i = 0; i < bets.length; i++) {
       var b = bets[i];
+      if (b.type === 'call') continue;
       var key = b.type + ':' + (b.value === undefined ? '' : b.value);
       totals[key] = (totals[key] || 0) + b.amountCents;
     }
@@ -4026,6 +4421,8 @@ function pageRuleta(user) {
     }
     if (totalBetEl) totalBetEl.textContent = money(totalBetCents());
     if (clearBtn) clearBtn.disabled = spinning || bets.length === 0;
+    if (repeatBtn) repeatBtn.disabled = spinning || !lastBet || lastBet.length === 0;
+    renderCalls();
   }
 
   function addBetFromCell(cell) {
@@ -4054,6 +4451,20 @@ function pageRuleta(user) {
         break;
       }
     }
+    showError('');
+    renderBets();
+  }
+
+  function repeatLastBet() {
+    if (spinning || !lastBet || lastBet.length === 0) return;
+    var copy = cloneBetList(lastBet);
+    var total = 0;
+    for (var i = 0; i < copy.length; i++) total += betCostCents(copy[i]);
+    if (isFinite(balanceCents) && total > balanceCents) {
+      showError('Saldo insuficiente para esta apuesta.');
+      return;
+    }
+    bets = copy; // reemplaza las fichas actuales, no las suma
     showError('');
     renderBets();
   }
@@ -4118,15 +4529,60 @@ function pageRuleta(user) {
       else spinBtn.removeAttribute('aria-busy');
     }
     for (var i = 0; i < chipEls.length; i++) chipEls[i].disabled = on;
+    for (var j = 0; j < callBtns.length; j++) callBtns[j].disabled = on;
+    for (var k = 0; k < callSelects.length; k++) callSelects[k].disabled = on;
     renderBets();
   }
 
   function highlightWinningSector(number) {
     if (!wheelEl) return;
+    var target = number === null || number === undefined ? null : String(number);
     var paths = wheelEl.querySelectorAll('.rlt-sector');
     for (var i = 0; i < paths.length; i++) {
-      paths[i].classList.toggle('is-winning', paths[i].getAttribute('data-number') === String(number));
+      paths[i].classList.toggle('is-winning', target !== null && paths[i].getAttribute('data-number') === target);
     }
+  }
+
+  function clearResultForSpin() {
+    highlightWinningSector(null);
+    resultBall.textContent = '—';
+    resultBall.dataset.color = 'none';
+    resultEl.classList.remove('is-win');
+    resultEl.textContent = 'Girando…';
+    if (breakdownEl) {
+      breakdownEl.hidden = true;
+      breakdownEl.innerHTML = '';
+    }
+    lastWinEl.textContent = money(0);
+  }
+
+  function renderBreakdown(payload) {
+    if (!breakdownEl) return;
+    breakdownEl.innerHTML = '';
+    var lines = [];
+    if (payload && Array.isArray(payload.payouts)) {
+      payload.payouts.forEach(function (p) {
+        if (!p || p.type !== 'call' || !Array.isArray(p.components)) return;
+        p.components.forEach(function (c) {
+          if (c.winCents > 0) {
+            var lbl = String(c.label || '').trim();
+            if (lbl) lbl = lbl.charAt(0).toLowerCase() + lbl.slice(1);
+            lines.push('Cayó ' + payload.number + ' → ' + lbl + ': +' + money(c.winCents));
+          }
+        });
+      });
+    }
+    if (!lines.length) {
+      breakdownEl.hidden = true;
+      return;
+    }
+    lines.forEach(function (line) {
+      var div = document.createElement('div');
+      div.className = 'rlt-breakdown-line';
+      div.textContent = line;
+      breakdownEl.appendChild(div);
+    });
+    breakdownEl.hidden = false;
   }
 
   function showResult(payload) {
@@ -4142,6 +4598,7 @@ function pageRuleta(user) {
       resultEl.textContent = 'Salió ' + payload.number + ' · ' + colorLabel + ' · sin premio.';
     }
     lastWinEl.textContent = money(payload.totalWinCents);
+    renderBreakdown(payload);
   }
 
   async function spin() {
@@ -4151,7 +4608,10 @@ function pageRuleta(user) {
       showError('Poné al menos una ficha en la mesa antes de girar.');
       return;
     }
+    var placedBets = cloneBetList(bets);
     setSpinning(true);
+    clearResultForSpin();
+    var anim = startSpinAnimation();
     var httpOk = false;
     var payload = null;
     try {
@@ -4167,22 +4627,28 @@ function pageRuleta(user) {
     }
 
     if (!httpOk || !payload || payload.error || typeof payload.number !== 'number') {
+      anim.cancel();
       var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el giro.' };
       var msg = err.code === 'INSUFFICIENT_FUNDS'
         ? 'Saldo insuficiente para esta apuesta.'
         : (err.message || 'No se pudo completar el giro.');
       setSpinning(false);
+      resultEl.textContent = 'No se pudo completar el giro.';
       showError(msg);
       if (payload && typeof payload.balanceCents === 'number') setBalance(payload.balanceCents);
       return;
     }
 
-    // La plata ya se movió en el server. Solo animamos la rueda hacia el
-    // número que el servidor sorteó (el cliente no decide nada).
-    resultEl.classList.remove('is-win');
-    resultEl.textContent = 'Girando…';
-    await animateWheel(payload.number);
+    // La plata ya se movió en el server. Guardamos la respuesta, pero no
+    // pintamos nada hasta que la pelotita termine de frenar en el casillero.
+    anim.settleTo(payload.number);
+    await anim.done;
+    // Un frame más para que se pinte la pelotita ya quieta antes de revelar.
+    await new Promise(function (resolve) {
+      requestAnimationFrame(function () { resolve(); });
+    });
 
+    saveLastBet(placedBets);
     setSpinning(false);
     setBalance(payload.balanceCents);
     showResult(payload);
@@ -4223,6 +4689,41 @@ function pageRuleta(user) {
     });
   }
 
+  callBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (spinning) return;
+      showCallDescription(btn);
+      addCallBet(btn.getAttribute('data-call'));
+    });
+    btn.addEventListener('mouseenter', function () { showCallDescription(btn); });
+    btn.addEventListener('focus', function () { showCallDescription(btn); });
+  });
+
+  callSelects.forEach(function (sel) {
+    sel.addEventListener('change', function () {
+      updateCallButtonMeta();
+      var btn = sel === callCenterSel ? document.getElementById('rlt-call-neighbors') : document.getElementById('rlt-call-final');
+      showCallDescription(btn);
+    });
+  });
+
+  if (callsActiveEl) {
+    callsActiveEl.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('.rlt-call-remove') : null;
+      if (!btn || spinning) return;
+      var idx = Number(btn.getAttribute('data-bet-index'));
+      if (Number.isInteger(idx) && idx >= 0 && idx < bets.length && bets[idx].type === 'call') {
+        bets.splice(idx, 1);
+        showError('');
+        renderBets();
+      }
+    });
+  }
+
+  if (repeatBtn) {
+    repeatBtn.addEventListener('click', repeatLastBet);
+  }
+
   if (clearBtn) {
     clearBtn.addEventListener('click', function () {
       if (spinning) return;
@@ -4240,6 +4741,7 @@ function pageRuleta(user) {
   }
 
   buildWheel();
+  updateCallButtonMeta();
   renderBets();
   renderHistory();
   loadHistory();

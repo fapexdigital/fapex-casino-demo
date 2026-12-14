@@ -40,6 +40,7 @@ export const BET_TYPES = Object.freeze([
   'high',
   'dozen',
   'column',
+  'call',
 ]);
 
 // Tipos que exigen `value` (número, docena o columna).
@@ -51,8 +52,116 @@ export const WHEEL_ORDER = Object.freeze([
   22, 18, 29, 7, 28, 12, 35, 3, 26,
 ]);
 
+export const CALL_BET_TYPES = Object.freeze(['voisins', 'tiers', 'orphelins', 'jeu_zero', 'neighbors', 'final']);
+
+// Definiciones de las jugadas anunciadas (ruleta francesa). Cada componente
+// tiene `chips` fichas sobre `numbers` y paga `multiplier` por ficha (total,
+// incluye la apuesta): pleno 35:1 -> x36, caballo 17:1 -> x18, trío 11:1 -> x12,
+// esquina 8:1 -> x9. La unidad es `amountCents`.
+export const CALL_BET_DEFS = Object.freeze({
+  voisins: Object.freeze({
+    name: 'Vecinos del 0',
+    chips: 9,
+    components: Object.freeze([
+      Object.freeze({ kind: 'trio', label: 'Trío 0-2-3', numbers: Object.freeze([0, 2, 3]), chips: 2, odds: '11:1', multiplier: 12 }),
+      Object.freeze({ kind: 'corner', label: 'Esquina 25-26-28-29', numbers: Object.freeze([25, 26, 28, 29]), chips: 2, odds: '8:1', multiplier: 9 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 4-7', numbers: Object.freeze([4, 7]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 12-15', numbers: Object.freeze([12, 15]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 18-21', numbers: Object.freeze([18, 21]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 19-22', numbers: Object.freeze([19, 22]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 32-35', numbers: Object.freeze([32, 35]), chips: 1, odds: '17:1', multiplier: 18 }),
+    ]),
+  }),
+  tiers: Object.freeze({
+    name: 'Tercios',
+    chips: 6,
+    components: Object.freeze([
+      Object.freeze({ kind: 'split', label: 'Caballo 5-8', numbers: Object.freeze([5, 8]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 10-11', numbers: Object.freeze([10, 11]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 13-16', numbers: Object.freeze([13, 16]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 23-24', numbers: Object.freeze([23, 24]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 27-30', numbers: Object.freeze([27, 30]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 33-36', numbers: Object.freeze([33, 36]), chips: 1, odds: '17:1', multiplier: 18 }),
+    ]),
+  }),
+  orphelins: Object.freeze({
+    name: 'Huérfanos',
+    chips: 5,
+    components: Object.freeze([
+      Object.freeze({ kind: 'straight', label: 'Pleno 1', numbers: Object.freeze([1]), chips: 1, odds: '35:1', multiplier: 36 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 6-9', numbers: Object.freeze([6, 9]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 14-17', numbers: Object.freeze([14, 17]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 17-20', numbers: Object.freeze([17, 20]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 31-34', numbers: Object.freeze([31, 34]), chips: 1, odds: '17:1', multiplier: 18 }),
+    ]),
+  }),
+  jeu_zero: Object.freeze({
+    name: 'Juego del 0',
+    chips: 4,
+    components: Object.freeze([
+      Object.freeze({ kind: 'split', label: 'Caballo 0-3', numbers: Object.freeze([0, 3]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 12-15', numbers: Object.freeze([12, 15]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'split', label: 'Caballo 32-35', numbers: Object.freeze([32, 35]), chips: 1, odds: '17:1', multiplier: 18 }),
+      Object.freeze({ kind: 'straight', label: 'Pleno 26', numbers: Object.freeze([26]), chips: 1, odds: '35:1', multiplier: 36 }),
+    ]),
+  }),
+  neighbors: Object.freeze({ name: 'Vecinos', chips: 5, components: Object.freeze([]), dynamic: 'center' }),
+  final: Object.freeze({ name: 'Finales', chips: 0, components: Object.freeze([]), dynamic: 'digit' }),
+});
+
 export function isValidNumber(n) {
   return Number.isInteger(n) && n >= 0 && n <= 36;
+}
+
+export function isCallBetType(value) {
+  return typeof value === 'string' && CALL_BET_TYPES.includes(value);
+}
+
+// Devuelve los componentes (fichas) de una jugada anunciada. Para neighbors y
+// final se calculan según center/digit; para el resto sale de CALL_BET_DEFS.
+export function callBetComponents(bet) {
+  if (!bet || bet.type !== 'call') return [];
+  const value = bet.value;
+  if (value === 'neighbors') {
+    if (!isValidNumber(bet.center)) return [];
+    const idx = WHEEL_ORDER.indexOf(bet.center);
+    const out = [];
+    for (let k = -2; k <= 2; k++) {
+      const n = WHEEL_ORDER[(idx + k + WHEEL_ORDER.length) % WHEEL_ORDER.length];
+      out.push({ kind: 'straight', label: `Pleno ${n}`, numbers: [n], chips: 1, odds: '35:1', multiplier: 36 });
+    }
+    return out;
+  }
+  if (value === 'final') {
+    if (!Number.isInteger(bet.digit) || bet.digit < 0 || bet.digit > 9) return [];
+    const out = [];
+    for (let n = 0; n <= 36; n++) {
+      if (n % 10 === bet.digit) {
+        out.push({ kind: 'straight', label: `Pleno ${n}`, numbers: [n], chips: 1, odds: '35:1', multiplier: 36 });
+      }
+    }
+    return out;
+  }
+  const def = CALL_BET_DEFS[value];
+  if (!def || !def.components) return [];
+  return def.components.map((c) => ({ ...c, numbers: [...c.numbers] }));
+}
+
+export function callBetComponentCount(bet) {
+  let chips = 0;
+  for (const c of callBetComponents(bet)) chips += c.chips;
+  return chips;
+}
+
+export function callBetCostCents(bet) {
+  if (!bet || bet.type !== 'call') return 0;
+  return callBetComponentCount(bet) * bet.amountCents;
+}
+
+export function callBetCoverage(bet) {
+  const seen = new Set();
+  for (const c of callBetComponents(bet)) for (const n of c.numbers) seen.add(n);
+  return [...seen].sort((a, b) => a - b);
 }
 
 export function colorOf(n) {
@@ -100,6 +209,34 @@ export function validateBets(bets) {
         message: `${label}: el monto tiene que estar entre ${MIN_CHIP_CENTS} y ${MAX_CHIP_CENTS} centavos.`,
       };
     }
+    if (type === 'call') {
+      if (!isCallBetType(bet.value)) {
+        return { ok: false, message: `${label}: jugada anunciada inválida (${JSON.stringify(bet.value)}).` };
+      }
+      const call = { type: 'call', value: bet.value, amountCents };
+      if (bet.value === 'neighbors') {
+        if (!isValidNumber(bet.center)) {
+          return { ok: false, message: `${label}: neighbors necesita center entero entre 0 y 36.` };
+        }
+        call.center = bet.center;
+        if (bet.digit !== undefined && bet.digit !== null) {
+          return { ok: false, message: `${label}: neighbors no lleva digit.` };
+        }
+      } else if (bet.value === 'final') {
+        if (!Number.isInteger(bet.digit) || bet.digit < 0 || bet.digit > 9) {
+          return { ok: false, message: `${label}: final necesita digit entero entre 0 y 9.` };
+        }
+        call.digit = bet.digit;
+        if (bet.center !== undefined && bet.center !== null) {
+          return { ok: false, message: `${label}: final no lleva center.` };
+        }
+      } else if ((bet.center !== undefined && bet.center !== null) || (bet.digit !== undefined && bet.digit !== null)) {
+        return { ok: false, message: `${label}: la jugada ${bet.value} no lleva center ni digit.` };
+      }
+      totalBetCents += callBetCostCents(call);
+      normalized.push(call);
+      continue;
+    }
     const out = { type, amountCents };
     if (VALUE_TYPES.has(type)) {
       const value = bet.value;
@@ -129,6 +266,13 @@ export function validateBets(bets) {
 // 0 = pierde. Pleno ×36, docena/columna ×3, chances simples ×2.
 export function betMultiplier(bet, n) {
   if (!isValidNumber(n)) throw new RangeError(`Número de ruleta inválido: ${JSON.stringify(n)}`);
+  if (bet && bet.type === 'call') {
+    let mult = 0;
+    for (const c of callBetComponents(bet)) {
+      if (c.numbers.includes(n)) mult += c.chips * c.multiplier;
+    }
+    return mult;
+  }
   switch (bet.type) {
     case 'straight':
       return bet.value === n ? 36 : 0;
@@ -158,6 +302,37 @@ export function evaluateBets(bets, number) {
   if (!isValidNumber(number)) throw new RangeError(`Número de ruleta inválido: ${JSON.stringify(number)}`);
   let totalWinCents = 0;
   const payouts = bets.map((bet) => {
+    if (bet && bet.type === 'call') {
+      const components = callBetComponents(bet);
+      let multiplier = 0;
+      const detail = components.map((c) => {
+        const hit = c.numbers.includes(number);
+        const cMult = hit ? c.chips * c.multiplier : 0;
+        if (hit) multiplier += cMult;
+        return {
+          kind: c.kind,
+          label: c.label,
+          numbers: [...c.numbers],
+          chips: c.chips,
+          odds: c.odds,
+          multiplier: c.multiplier,
+          winCents: bet.amountCents * cMult,
+        };
+      });
+      const winCents = bet.amountCents * multiplier;
+      totalWinCents += winCents;
+      return {
+        type: 'call',
+        value: bet.value,
+        ...(bet.center !== undefined ? { center: bet.center } : {}),
+        ...(bet.digit !== undefined ? { digit: bet.digit } : {}),
+        amountCents: bet.amountCents,
+        costCents: callBetCostCents(bet),
+        multiplier,
+        winCents,
+        components: detail,
+      };
+    }
     const multiplier = betMultiplier(bet, number);
     const winCents = bet.amountCents * multiplier;
     totalWinCents += winCents;
@@ -177,11 +352,20 @@ export function drawNumber(randInt = crypto.randomInt) {
 }
 
 // Simula `spins` giros apostando 1 unidad a una apuesta fija (type, value).
-export function simulateRouletteRtp({ type, value, spins = 100_000, randInt } = {}) {
+export function simulateRouletteRtp({ type, value, center, digit, spins = 100_000, randInt } = {}) {
   if (!BET_TYPES.includes(type)) throw new RangeError(`Tipo de apuesta inválido: ${JSON.stringify(type)}`);
   if (!Number.isSafeInteger(spins) || spins <= 0) throw new RangeError('spins inválido');
   const draw = randInt || (() => crypto.randomInt(37));
-  const bet = { type, ...(value !== undefined ? { value } : {}) };
+  const bet = {
+    type,
+    ...(value !== undefined ? { value } : {}),
+    ...(center !== undefined ? { center } : {}),
+    ...(digit !== undefined ? { digit } : {}),
+  };
+  if (type === 'call' && callBetComponents(bet).length === 0) {
+    throw new RangeError(`Jugada anunciada inválida: ${JSON.stringify(value)}`);
+  }
+  const perSpinCost = type === 'call' ? callBetComponentCount(bet) : 1;
   let wins = 0;
   let totalWin = 0;
   for (let i = 0; i < spins; i++) {
@@ -190,15 +374,18 @@ export function simulateRouletteRtp({ type, value, spins = 100_000, randInt } = 
     if (m > 0) wins++;
     totalWin += m;
   }
+  const totalStaked = spins * perSpinCost;
   return {
     spins,
     type,
     ...(value !== undefined ? { value } : {}),
+    ...(center !== undefined ? { center } : {}),
+    ...(digit !== undefined ? { digit } : {}),
     wins,
-    totalStaked: spins,
+    totalStaked,
     totalWin,
     hitRate: wins / spins,
-    measuredRtp: totalWin / spins,
+    measuredRtp: totalWin / totalStaked,
     theoreticalRtp: RTP,
   };
 }

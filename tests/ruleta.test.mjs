@@ -31,6 +31,12 @@ import {
   MIN_CHIP_CENTS,
   MAX_CHIP_CENTS,
   MAX_BETS,
+  MAX_TOTAL_CENTS,
+  CALL_BET_TYPES,
+  CALL_BET_DEFS,
+  callBetComponents,
+  callBetCostCents,
+  callBetCoverage,
 } from '../src/ruleta.mjs';
 import { mulberry32 } from '../src/own-game.mjs';
 
@@ -837,6 +843,295 @@ test('6. Ruleta: si falla el win después del bet → rollback firmado y saldo i
     assert.equal(audit.res.status, 200);
     assert.ok(audit.text.includes(fmtMoney(0)));
     assert.doesNotMatch(audit.text, /DIFERENCIAS/);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('7. Ruleta: jugadas anunciadas (call bets) cubren, pagan por número, validan y dan RTP 36/37', () => {
+  assert.deepEqual([...CALL_BET_TYPES], ['voisins', 'tiers', 'orphelins', 'jeu_zero', 'neighbors', 'final']);
+  const unit = 100;
+  const call = (value, extra = {}) => ({ type: 'call', value, amountCents: unit, ...extra });
+
+  // Composición y costo en unidades.
+  assert.equal(CALL_BET_DEFS.voisins.chips, 9);
+  assert.equal(callBetComponents(call('voisins')).length, 7);
+  assert.equal(callBetComponents(call('voisins')).reduce((a, c) => a + c.chips, 0), 9);
+  assert.equal(callBetCostCents(call('voisins')), 9 * unit);
+  assert.equal(callBetCoverage(call('voisins')).length, 17);
+  assert.deepEqual(callBetCoverage(call('voisins')), [0, 2, 3, 4, 7, 12, 15, 18, 19, 21, 22, 25, 26, 28, 29, 32, 35]);
+  assert.equal(callBetCostCents(call('tiers')), 6 * unit);
+  assert.equal(callBetCoverage(call('tiers')).length, 12);
+  assert.equal(callBetCostCents(call('orphelins')), 5 * unit);
+  assert.deepEqual(callBetCoverage(call('orphelins')), [1, 6, 9, 14, 17, 20, 31, 34]);
+  assert.equal(callBetCostCents(call('jeu_zero')), 4 * unit);
+  assert.deepEqual(callBetCoverage(call('jeu_zero')), [0, 3, 12, 15, 26, 32, 35]);
+  assert.equal(callBetCostCents(call('neighbors', { center: 17 })), 5 * unit);
+  assert.deepEqual(callBetCoverage(call('neighbors', { center: 17 })), [2, 6, 17, 25, 34]);
+  assert.equal(callBetCostCents(call('final', { digit: 7 })), 3 * unit);
+  assert.deepEqual(callBetCoverage(call('final', { digit: 7 })), [7, 17, 27]);
+  assert.equal(callBetCostCents(call('final', { digit: 0 })), 4 * unit);
+  assert.deepEqual(callBetCoverage(call('final', { digit: 0 })), [0, 10, 20, 30]);
+
+  // Pagos por número (sobre la unidad de 100).
+  const payCases = [
+    [call('voisins'), 0, 2400, 'Trío 0-2-3'],
+    [call('voisins'), 3, 2400, 'Trío 0-2-3'],
+    [call('voisins'), 29, 1800, 'Esquina 25-26-28-29'],
+    [call('voisins'), 28, 1800, 'Esquina 25-26-28-29'],
+    [call('voisins'), 32, 1800, 'Caballo 32-35'],
+    [call('voisins'), 1, 0, null],
+    [call('tiers'), 5, 1800, 'Caballo 5-8'],
+    [call('tiers'), 8, 1800, 'Caballo 5-8'],
+    [call('tiers'), 33, 1800, 'Caballo 33-36'],
+    [call('tiers'), 0, 0, null],
+    [call('orphelins'), 1, 3600, 'Pleno 1'],
+    [call('orphelins'), 6, 1800, 'Caballo 6-9'],
+    [call('orphelins'), 17, 3600, null],
+    [call('orphelins'), 34, 1800, 'Caballo 31-34'],
+    [call('jeu_zero'), 26, 3600, 'Pleno 26'],
+    [call('jeu_zero'), 0, 1800, 'Caballo 0-3'],
+    [call('jeu_zero'), 32, 1800, 'Caballo 32-35'],
+    [call('jeu_zero'), 1, 0, null],
+    [call('neighbors', { center: 17 }), 2, 3600, 'Pleno 2'],
+    [call('neighbors', { center: 17 }), 25, 3600, 'Pleno 25'],
+    [call('neighbors', { center: 17 }), 17, 3600, 'Pleno 17'],
+    [call('neighbors', { center: 17 }), 34, 3600, 'Pleno 34'],
+    [call('neighbors', { center: 17 }), 6, 3600, 'Pleno 6'],
+    [call('neighbors', { center: 17 }), 0, 0, null],
+    [call('final', { digit: 7 }), 7, 3600, 'Pleno 7'],
+    [call('final', { digit: 7 }), 17, 3600, 'Pleno 17'],
+    [call('final', { digit: 7 }), 27, 3600, 'Pleno 27'],
+    [call('final', { digit: 7 }), 0, 0, null],
+    [call('final', { digit: 0 }), 0, 3600, 'Pleno 0'],
+    [call('final', { digit: 0 }), 30, 3600, 'Pleno 30'],
+  ];
+  for (const [bet, n, expected, label] of payCases) {
+    const ev = evaluateBets([bet], n);
+    assert.equal(ev.totalWinCents, expected, `${bet.value}${bet.center ?? ''}${bet.digit ?? ''} con ${n}`);
+    const p = ev.payouts[0];
+    assert.equal(p.type, 'call');
+    assert.equal(p.value, bet.value);
+    assert.equal(p.costCents, callBetCostCents(bet));
+    assert.equal(p.components.length, callBetComponents(bet).length);
+    assert.equal(p.winCents, expected);
+    if (label) {
+      const hit = p.components.filter((c) => c.winCents > 0);
+      assert.equal(hit.length, 1, `${bet.value} con ${n}: un componente paga`);
+      assert.equal(hit[0].label, label);
+    }
+  }
+  // Huérfanos con 17 cobra los DOS caballos (14-17 y 17-20).
+  const orph17 = evaluateBets([call('orphelins')], 17);
+  const hit17 = orph17.payouts[0].components.filter((c) => c.winCents > 0);
+  assert.equal(hit17.length, 2);
+  assert.deepEqual(hit17.map((c) => c.label).sort(), ['Caballo 14-17', 'Caballo 17-20']);
+  assert.equal(hit17.reduce((a, c) => a + c.winCents, 0), 3600);
+  // Multiplicador agregado sobre la unidad.
+  assert.equal(betMultiplier(call('voisins'), 0), 24);
+  assert.equal(betMultiplier(call('orphelins'), 17), 36);
+  assert.equal(betMultiplier(call('final', { digit: 0 }), 10), 36);
+
+  // Validación pura de call bets.
+  const validCalls = [
+    call('voisins'),
+    call('tiers'),
+    call('orphelins'),
+    call('jeu_zero'),
+    call('neighbors', { center: 0 }),
+    call('neighbors', { center: 36 }),
+    call('final', { digit: 0 }),
+    call('final', { digit: 9 }),
+  ];
+  for (const b of validCalls) assert.equal(validateBets([b]).ok, true, `válida: ${JSON.stringify(b)}`);
+  assert.equal(validateBets([call('voisins')]).totalBetCents, 900);
+  assert.equal(validateBets([call('tiers')]).totalBetCents, 600);
+  assert.equal(validateBets([call('orphelins')]).totalBetCents, 500);
+  assert.equal(validateBets([call('jeu_zero')]).totalBetCents, 400);
+  assert.equal(validateBets([call('final', { digit: 7 })]).totalBetCents, 300);
+  assert.equal(validateBets([call('final', { digit: 0 })]).totalBetCents, 400);
+  assert.equal(validateBets([call('neighbors', { center: 17 })]).totalBetCents, 500);
+  const twoVoisinsMax = [call('voisins', { amountCents: 5000 }), call('voisins', { amountCents: 5000 })];
+  assert.equal(validateBets(twoVoisinsMax).ok, true);
+  assert.equal(validateBets(twoVoisinsMax).totalBetCents, 90000);
+  assert.equal(MAX_TOTAL_CENTS, 100000);
+  const badCalls = [
+    call('foo'),
+    call(''),
+    call('voisins', { center: 5 }),
+    call('voisins', { digit: 5 }),
+    call('tiers', { center: 0 }),
+    call('orphelins', { digit: 7 }),
+    call('jeu_zero', { center: 1 }),
+    call('neighbors'),
+    call('neighbors', { center: -1 }),
+    call('neighbors', { center: 37 }),
+    call('neighbors', { center: 1.5 }),
+    call('neighbors', { center: '17' }),
+    call('neighbors', { center: 17, digit: 7 }),
+    call('final'),
+    call('final', { digit: -1 }),
+    call('final', { digit: 10 }),
+    call('final', { digit: 1.5 }),
+    call('final', { digit: '7' }),
+    call('final', { digit: 7, center: 17 }),
+    call('voisins', { amountCents: 9 }),
+    call('voisins', { amountCents: 5001 }),
+    call('voisins', { amountCents: 100.5 }),
+    call('voisins', { amountCents: '100' }),
+    { type: 'call', value: 'voisins' },
+  ];
+  for (const b of badCalls) {
+    const r = validateBets([b]);
+    assert.equal(r.ok, false, `tiene que rechazar ${JSON.stringify(b)}`);
+    assert.ok(r.message && r.message.length > 5);
+  }
+  // Total del giro (call incluido) por encima del máximo: 2 voisins + tiers al máximo = 120.000.
+  assert.equal(validateBets([...twoVoisinsMax, call('tiers', { amountCents: 5000 })]).ok, false);
+
+  // RTP teórico exacto 36/37 y simulado para cada jugada.
+  const randInt = (() => {
+    const next = mulberry32(20261214);
+    return (limit) => Math.floor(next() * limit);
+  })();
+  const allCallBets = [
+    call('voisins'),
+    call('tiers'),
+    call('orphelins'),
+    call('jeu_zero'),
+    call('neighbors', { center: 17 }),
+    call('final', { digit: 7 }),
+    call('final', { digit: 0 }),
+  ];
+  for (const bet of allCallBets) {
+    const cost = callBetCostCents(bet);
+    let sum = 0;
+    for (let n = 0; n <= 36; n++) sum += betMultiplier(bet, n) * bet.amountCents;
+    assert.ok(Math.abs(sum / 37 / cost - RTP) < 1e-12, `${bet.value} RTP teórico 36/37`);
+    const sim = simulateRouletteRtp({
+      type: 'call',
+      value: bet.value,
+      ...(bet.center !== undefined ? { center: bet.center } : {}),
+      ...(bet.digit !== undefined ? { digit: bet.digit } : {}),
+      spins: 100_000,
+      randInt,
+    });
+    assert.ok(
+      Math.abs(sim.measuredRtp - 36 / 37) <= 0.015,
+      `RTP ${bet.value}: ${(sim.measuredRtp * 100).toFixed(3)}% fuera de 97,3% ± 1,5 pp`,
+    );
+  }
+});
+
+test('8. Ruleta: call bets end-to-end en /api/ruleta/spin (débito total, pago, detalle y saldo insuficiente)', async () => {
+  const dbPath = path.join(TMP_ROOT, 'calls.db');
+  const srv = await startServer({
+    dbPath,
+    env: { RULETA_TEST_HOOKS: '1', RULETA_TEST_FORCE_NUMBER: '0' },
+  });
+  try {
+    const log = await login(srv.baseUrl, 'demo@demo.com', 'demo1234');
+    assert.equal(log.res.status, 303);
+    const cookie = log.cookie;
+    const userId = 1;
+    const before = snapshot(dbPath, userId);
+
+    const invalidCalls = [
+      [{ type: 'call', value: 'foo', amountCents: 100 }],
+      [{ type: 'call', value: 'neighbors', amountCents: 100 }],
+      [{ type: 'call', value: 'neighbors', center: 37, amountCents: 100 }],
+      [{ type: 'call', value: 'final', digit: 10, amountCents: 100 }],
+      [{ type: 'call', value: 'final', amountCents: 100 }],
+      [{ type: 'call', value: 'voisins', amountCents: 9 }],
+      [{ type: 'call', value: 'voisins', center: 0, amountCents: 100 }],
+      Array.from({ length: 3 }, () => ({ type: 'call', value: 'voisins', amountCents: 5000 })),
+    ];
+    for (const bets of invalidCalls) {
+      const r = await spin(srv.baseUrl, cookie, bets);
+      assert.equal(r.status, 400, JSON.stringify(bets));
+      assert.equal(r.payload?.error?.code, 'INVALID_BET');
+      assert.ok(r.payload.error.message.length > 5);
+    }
+    const afterInvalid = snapshot(dbPath, userId);
+    assert.equal(afterInvalid.total, before.total);
+    assert.equal(afterInvalid.entries, before.entries);
+    assert.equal(afterInvalid.bets, before.bets);
+
+    // Giro mixto: voisins 100 (cuesta 900, con 0 paga trío 2×12×100=2400),
+    // tiers 50 (cuesta 300, pierde con 0) y pleno 21 100 (pierde).
+    const bets = [
+      { type: 'call', value: 'voisins', amountCents: 100 },
+      { type: 'call', value: 'tiers', amountCents: 50 },
+      { type: 'straight', value: 21, amountCents: 100 },
+    ];
+    const r = await spin(srv.baseUrl, cookie, bets);
+    assert.equal(r.status, 200, r.text);
+    const p = r.payload;
+    assert.equal(p.number, 0);
+    assert.equal(p.color, 'green');
+    assert.equal(p.betCents, 900 + 300 + 100);
+    assert.equal(p.totalWinCents, 2400);
+    assert.equal(p.balanceCents, before.total - 1300 + 2400);
+    assert.equal(p.payouts.length, 3);
+    assert.equal(p.payouts[0].type, 'call');
+    assert.equal(p.payouts[0].value, 'voisins');
+    assert.equal(p.payouts[0].costCents, 900);
+    assert.equal(p.payouts[0].winCents, 2400);
+    assert.equal(p.payouts[0].multiplier, 24);
+    const hit = p.payouts[0].components.filter((c) => c.winCents > 0);
+    assert.equal(hit.length, 1);
+    assert.equal(hit[0].label, 'Trío 0-2-3');
+    assert.equal(hit[0].winCents, 2400);
+    assert.equal(p.payouts[1].type, 'call');
+    assert.equal(p.payouts[1].value, 'tiers');
+    assert.equal(p.payouts[1].costCents, 300);
+    assert.equal(p.payouts[1].winCents, 0);
+    assert.equal(p.payouts[2].type, 'straight');
+    assert.equal(p.payouts[2].winCents, 0);
+    assert.equal(p.payouts.reduce((a, x) => a + x.winCents, 0), p.totalWinCents);
+
+    const after = snapshot(dbPath, userId);
+    assert.equal(after.total, before.total - 1300 + 2400);
+    assert.equal(after.bets, before.bets + 2, 'fila bet + fila win');
+    const row = readDb(dbPath, (db) =>
+      db.prepare('SELECT * FROM roulette_spins WHERE player_id = ? ORDER BY id DESC LIMIT 1').get(userId),
+    );
+    assert.equal(row.number, 0);
+    assert.equal(row.total_bet, 1300);
+    assert.equal(row.total_win, 2400);
+    assert.equal(JSON.parse(row.bets_json).filter((b) => b.type === 'call').length, 2);
+    const info = (await getJson(srv.baseUrl, '/api/ruleta/history', cookie)).payload.spins[0];
+    assert.equal(info.totalBetCents, 1300);
+    assert.equal(info.totalWinCents, 2400);
+
+    // Saldo insuficiente para el TOTAL de la jugada: jugador con 10 centavos,
+    // voisins unidad 10 cuesta 90 → rechazo completo sin mover nada.
+    const admin = await login(srv.baseUrl, 'admin@demo.com', 'admin1234');
+    const email = `pobre-call-${crypto.randomUUID().slice(0, 8)}@test.local`;
+    const reg = await request(srv.baseUrl, '/register', { method: 'POST', form: { email, password: 'clave1234' } });
+    assert.equal(reg.res.status, 303);
+    const poorId = readDb(dbPath, (db) => Number(db.prepare('SELECT id FROM users WHERE email = ?').get(email).id));
+    const wd = await request(srv.baseUrl, `/admin/user/${poorId}/withdraw`, {
+      method: 'POST',
+      cookie: admin.cookie,
+      form: { amount: '999.90', reason: 'test call sin saldo' },
+    });
+    assert.equal(wd.res.status, 303);
+    const poorBefore = snapshot(dbPath, poorId);
+    assert.equal(poorBefore.total, 10);
+    const poorSpin = await spin(srv.baseUrl, reg.cookie, [{ type: 'call', value: 'voisins', amountCents: 10 }]);
+    assert.equal(poorSpin.status, 400, poorSpin.text);
+    assert.equal(poorSpin.payload?.error?.code, 'INSUFFICIENT_FUNDS');
+    const poorAfter = snapshot(dbPath, poorId);
+    assert.equal(poorAfter.total, 10);
+    assert.equal(poorAfter.entries, poorBefore.entries);
+    assert.equal(poorAfter.bets, poorBefore.bets);
+    assert.equal(
+      readDb(dbPath, (db) => Number(db.prepare('SELECT COUNT(*) AS n FROM roulette_spins WHERE player_id = ?').get(poorId).n)),
+      0,
+    );
+
+    assertLedgerHealthy(dbPath);
   } finally {
     await srv.stop();
   }

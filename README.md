@@ -566,6 +566,32 @@ RTP teórico **36/37 = 97,297 %** en todas las apuestas (cada una paga 36 unidad
 números). Verificado en `tests/ruleta.test.mjs` test 1: **100.000 giros a rojo → 97,202 %** (exigido
 95 %–99 %) y **100.000 giros a un pleno → 98,352 %** (teórico 97,297 %, tolerancia ±1,5 pp).
 
+### Jugadas anunciadas (call bets)
+
+Se apuesta una **unidad** (`amountCents` de 10 a 5.000) y la jugada multiplica el patrón de fichas.
+En `bets[]` van como `{ type: 'call', value, center? (solo neighbors), digit? (solo final), amountCents }`.
+El costo total de la jugada es `fichas × unidad`; cuenta para el máximo de 100.000 centavos del giro y
+si el saldo no alcanza para el total se rechaza completa (`INSUFFICIENT_FUNDS`), sin fichas a medias.
+
+| `value` | Jugada | Composición (fichas × pago) | Números | Costo |
+|---|---|---|---|---:|
+| `voisins` | Vecinos del 0 | 2× trío 0-2-3 (11:1) · 2× esquina 25-26-28-29 (8:1) · 1× caballo 4-7, 12-15, 18-21, 19-22, 32-35 (17:1) | 17 | 9 × unidad |
+| `tiers` | Tercios | 1× caballo 5-8, 10-11, 13-16, 23-24, 27-30, 33-36 (17:1) | 12 | 6 × unidad |
+| `orphelins` | Huérfanos | 1× pleno 1 (35:1) · 1× caballo 6-9, 14-17, 17-20, 31-34 (17:1) — el 17 cobra los dos caballos | 8 | 5 × unidad |
+| `jeu_zero` | Juego del 0 | 1× caballo 0-3, 12-15, 32-35 (17:1) · 1× pleno 26 (35:1) | 7 | 4 × unidad |
+| `neighbors` | Vecinos de un número (`center` 0–36) | 5 plenos: centro ±2 en el cilindro europeo (35:1) | 5 | 5 × unidad |
+| `final` | Finales (`digit` 0–9) | 1 pleno a cada número terminado en el dígito (35:1) | 3 o 4 | 3 o 4 × unidad |
+
+Pagos totales por ficha: pleno 35:1 (×36), caballo 17:1 (×18), trío 11:1 (×12), esquina 8:1 (×9).
+Todas dan RTP **36/37 = 97,297 %**; los tests 7 y 8 de `tests/ruleta.test.mjs` cubren pagos por número,
+validaciones (`value`, `center`, `digit`, montos y total), RTP simulado (voisins, tiers y el resto) y
+el circuito end-to-end con detalle en `payouts[].components` (`label`, `odds`, `winCents`).
+En `/ruleta` la sección **Jugadas** permite agregar/quitar estas jugadas con la ficha seleccionada como
+unidad, marca en dorado los números cubiertos, muestra el desglose al revelar el resultado y las
+incluye en **Repetir apuesta**. La animación de la rueda frena con ángulo aleatorio y recién ahí
+revela número, color, premio y desglose; el botón Repetir apuesta guarda la última apuesta en
+`sessionStorage` por jugador.
+
 ### Endpoint y circuito de plata
 
 `POST /api/ruleta/spin` con `{ bets: [...] }` (sesión obligatoria):
@@ -590,7 +616,7 @@ hace fallar el `win` para probar el rollback.
 ## 12. Cómo probarlo
 
 ```bash
-# todos los tests (11 del motor + 3 de admin + 8 de Frutas 3x3 + 6 de Crash + 6 de Ruleta = 34)
+# todos los tests (39: incluye 8 de Ruleta con jugadas anunciadas)
 node --test tests/
 
 # solo los tests del motor
