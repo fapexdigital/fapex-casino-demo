@@ -216,6 +216,7 @@ export function renderAuroraPage({ user, game, bonus, money, recent }) {
 
       <div class="aur-ctl-center">
         <button class="aur-spin" id="aur-spin" type="button" aria-label="Girar"><span class="aur-spin-ico" aria-hidden="true">${SPIN_SVG}${SPIN_WAIT_SVG}</span><span class="aur-spin-badge" id="aur-spin-badge"${bonusActive ? '' : ' hidden'}>GRATIS</span></button>
+        <div class="aur-loading" id="aur-loading"><div class="aur-spin-loader"></div></div>
       </div>
 
       <div class="aur-ctl-right">

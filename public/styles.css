@@ -16547,6 +16547,17 @@ body.aur-body .wrap-bare { display: block; }
   .aur-tools #aur-auto-label { display: none; }
   .aur-tools .t-ico { width: 23px; height: 23px; background: none; }
   .aur-tools .t-ico svg { width: 15px; height: 15px; }
+  /* ---------- Loading spinner ---------- */
+  .aur-loading {
+    position: absolute; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center;
+    opacity: 0; transition: opacity 0.2s;
+  }
+  .aur-loading.active { opacity: 1; }
+  .aur-spin-loader {
+    width: 32px; height: 32px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #f5c451;
+    border-radius: 50%; animation: aur-spin 0.8s linear infinite;
+  }
+  @keyframes aur-spin { to { transform: rotate(360deg); } }
   .aur-tools .aur-toggle.on .t-ico { background: none; }
   .aur-buy { grid-area: buy; justify-self: stretch; height: 52px; padding: 0 8px; gap: 7px; font-size: 9px; letter-spacing: 0.06em; border-radius: 13px; justify-content: center; }
   .aur-buy .buy-ico { width: 24px; height: 24px; }

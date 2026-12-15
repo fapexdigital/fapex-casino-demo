@@ -29,6 +29,7 @@
   var appEl = $('aur-app');
   var gridEl = $('aur-grid');
   var flyEl = $('aur-fly-layer');
+  var loadingEl = $('aur-loading');
   var frameEl = $('aur-frame');
   var heroEl = $('aur-hero-img');
   var toastEl = $('aur-toast');
@@ -743,6 +744,7 @@
       syncBonus(null);
     }
     state.spinning = true;
+    if (loadingEl) loadingEl.classList.add('active');
     updateUI();
     Sound.unlock();
     sfx('spin');
@@ -957,6 +959,7 @@
       buildGrid(showcaseGrid(), null);
       setBar('¡TIRADAS GRATIS!', '');
       state.spinning = false;
+      if (loadingEl) loadingEl.classList.remove('active');
       updateUI();
       // Auto-play del bonus comprado
       if (state.bonus && state.bonus.spinsLeft > 0) runBonusAutoplay();
