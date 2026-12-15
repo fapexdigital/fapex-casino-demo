@@ -9891,13 +9891,24 @@ function crashEngineShutdown() {
 
 function crashValidateAutoCashout(raw) {
   if (raw == null) return { ok: true, value: null };
-  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < CRASH_AUTO_MIN_X100 || raw > CRASH_AUTO_MAX_X100) {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    return { ok: false, message: 'El auto-cobro tiene que ser un número entero.' };
+  }
+  // Rango expandido: de 1.01× a 1000.00×, con paso de 5 (5 = 0.05×) para evitar patrones exactos
+  const min = CRASH_AUTO_MIN_X100;
+  const max = CRASH_AUTO_MAX_X100;
+  const step = 5; // 5 centésimas = 0.05× de variación
+  if (raw < min || raw > max || raw % step !== 0) {
     return {
       ok: false,
-      message: `El auto-cobro tiene que ser un entero en centésimas entre ${CRASH_AUTO_MIN_X100} (1.01×) y ${CRASH_AUTO_MAX_X100} (1000.00×).`,
+      message: `El auto-cobro tiene que ser un entero en centésimas entre ${CRASH_AUTO_MIN_X100} (1.01×) y ${CRASH_AUTO_MAX_X100} (1000.00×), múltiplo de ${step} (0.05×).`,
     };
   }
-  return { ok: true, value: raw };
+  // Añadir pequeño jitter aleatorio (±1 step) para evitar patrones exactos entre bots
+  const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, o 1 step (±0.05×)
+  const jittered = raw + jitter * step;
+  if (jittered < min || jittered > max) return { ok: true, value: raw }; // no aplicar jitter si se sale del rango
+  return { ok: true, value: jittered };
 }
 
 async function handleCrashBet(req, res, user) {
