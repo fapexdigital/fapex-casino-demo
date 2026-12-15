@@ -64,6 +64,9 @@
 
   var savedStateKey = 'aurora-saved-state';
 
+// Inicializar state.history como array vacío (seguridad)
+state.history = state.history || [];
+
 // Cargar estado guardado del localStorage.
  // Esta función es la fuente principal de balance: si hay un balance guardado
  // en localStorage, se usa en lugar del valor que envíe el server (evita que

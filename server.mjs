@@ -9488,18 +9488,12 @@ function crashPlanBots(now) {
   const windowMs = Math.max(10, CRASH_MULTI_WAIT_MS * 0.78);
   return names.map((name) => {
     var baseAutoX100 = autoChoices[Math.floor(Math.random() * autoChoices.length)];
-    // Aplicar jitter ±5% (±0.05×) al auto-cashout para variar el comportamiento
-    // Usar hash del nombre para offset independiente por bot (misma semilla = distinto jitter por bot)
-    const botHash = name.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-    const jitterBase = 1 + (Math.random() - 0.5) * 0.1; // -5% a +5%
-    // Aplicar offset determinista por bot dentro del jitter
-    const botJitter = 1 + ((botHash % 100) / 1000) * 0.02; // ±2% extra por bot
-    // Aplicar jitter independiente por bot: hash del nombre asegura que
+    // Aplicar jitter determinista por bot: hash del nombre asegura que
 // dos bots con mismo objetivo base terminen en múltiplos distintos
-// y que los valores varíen entre rondas (nuevo Math.random() cada ronda)
+// y que los valores varíen entre rondas (usando offset fijo por bot)
 const botHash = name.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
 const botOffset = (botHash % 97) / 500 + 0.98; // 0.98 a 1.18,offset determinista por bot
-var autoX100 = Math.round(baseAutoX100 * jitterBase * botOffset);
+var autoX100 = Math.round(baseAutoX100 * botOffset);
     // Asegurar límites mín/máx
     autoX100 = Math.max(120, Math.min(500, autoX100));
     return {
@@ -9930,15 +9924,9 @@ async function handleCrashBet(req, res, user) {
   if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
   const autoCheck = crashValidateAutoCashout(parsed.body.autoCashoutX100);
   if (!autoCheck.ok) return ownGameError(res, 400, 'INVALID_BET', autoCheck.message);
-  // Aplicar pequeño jitter aleatorio cuando hay bots activos para evitar patrones exactos de 1.50×
+  // Aplicar jitter determinista por bot (já calculado en crashPlanBots)
+  // Esto asegura que dos bots con mismo objetivo base terminen en multiples distintos
   let autoX100 = autoCheck.value;
-  if (CRASH_BOTS > 0) {
-    const step = 5; // 5 centésimas = 0.05× de variación
-    const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, o 1 step
-    autoX100 = autoCheck.value + jitter * step;
-    if (autoX100 < CRASH_AUTO_MIN_X100) autoX100 = CRASH_AUTO_MIN_X100;
-    if (autoX100 > CRASH_AUTO_MAX_X100) autoX100 = CRASH_AUTO_MAX_X100;
-  }
   if (Number(user.frozen) === 1) {
     return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
   }
