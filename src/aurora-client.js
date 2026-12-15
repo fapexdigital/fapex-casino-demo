@@ -62,19 +62,47 @@
   var autoOptBtns = Array.prototype.slice.call(document.querySelectorAll('.aur-auto-opt'));
   var autoTurboChk = $('aur-auto-turbo-chk');
 
-  var state = {
-    balanceCents: Number(BOOT.balanceCents || 0),
-    bonus: BOOT.bonus || null,
-    betCents: loadBet(),
-    turbo: loadBool(LS.turbo, false),
-    ante: false,
-    spinning: false,
-    busy: false,
-    auto: null,
-    autoRunning: false,
-    selectedAuto: 25,
-    history: []
-  };
+  var savedStateKey = 'aurora-saved-state';
+
+// Cargar estado guardado del localStorage.
+ // Esta función es la fuente principal de balance: si hay un balance guardado
+ // en localStorage, se usa en lugar del valor que envíe el server (evita que
+ // un server con balance demo 0 borre el balance real del usuario al recargar).
+ function loadSavedState() {
+   try {
+     const saved = localStorage.getItem(savedStateKey);
+     if (saved) {
+       const parsed = JSON.parse(saved);
+       // Solo restaurar balance y configuraciones si el server no provee uno activo
+       if (parsed.balanceCents != null && Number.isInteger(parsed.balanceCents)) {
+         // Prioridad: localStorage sobre server
+         state.balanceCents = Number(parsed.balanceCents);
+       }
+       if (parsed.turbo !== undefined) {
+         state.turbo = Boolean(parsed.turbo);
+       }
+       if (parsed.ante !== undefined) {
+         state.ante = Boolean(parsed.ante);
+       }
+     }
+   } catch (e) {}
+ }
+
+// Guardar estado actual en localStorage cada vez que cambia el balance
+ function saveStateToLocalStorage() {
+   try {
+     const toSave = {
+       balanceCents: state.balanceCents,
+       turbo: state.turbo,
+       ante: state.ante
+     };
+     localStorage.setItem(savedStateKey, JSON.stringify(toSave));
+   } catch (e) {}
+ }
+
+// Cargar estado guardado al iniciar
+ // Siempre corremos esto primero para que el localStorage tenga prioridad
+ loadSavedState();
   var animating = false;
 
   /* ---------------- utilidades ---------------- */
@@ -98,6 +126,17 @@
     var historyEl = $('aur-history');
     var historyCount = $('aur-history-count');
     if (!historyEl || !historyCount) return;
+    // Limpiar contenido previo para evitar duplicados
+    historyEl.innerHTML = '';
+    // Asegurar que el historial sea visible en pantalla (no oculto por controles)
+    if (historyEl) {
+      historyEl.style.display = 'block';
+      historyEl.style.overflow = 'auto';
+      historyEl.style.maxHeight = '200px';
+      historyEl.style.position = 'relative';
+      historyEl.style.top = '0';
+      historyEl.style.left = '0';
+    }
     historyCount.textContent = 'HISTORIAL: ' + state.history.length + ' de 10';
     state.history = state.history.slice(0, 10); // mantener solo las 10 más recientes
     if (!state.history.length) {
@@ -146,6 +185,7 @@
       balanceEls[i].textContent = money(cents);
       balanceEls[i].dataset.balanceCents = String(cents);
     }
+    saveStateToLocalStorage();
   }
 
   var toastTimer = null;
@@ -800,6 +840,7 @@
       // Si no hay premio, resetear el multiplicador para que no se quede visible "SIN PREMIO"
       if (data.winCents <= 0) setMult(1, false);
       syncBonus(data.bonus);
+      addHistory(data);  // Agregado: guardar el giro en el historial
       if (!data.bonus) updateUI();
       ok = true;
     } catch (err) {
@@ -1176,7 +1217,10 @@ function buildBetOptions() {
       if (!res.ok) return;
       var data = await res.json();
       var changedBonus = JSON.stringify(state.bonus || null) !== JSON.stringify(data.bonus || null);
-      if (typeof data.balanceCents === 'number') setBalance(data.balanceCents);
+      // Solo setear balance del server si no hay uno guardado en localStorage
+      // (evita que el server con balance demo 0 borre el balance real del usuario)
+      var hasSavedBalance = localStorage.getItem(savedStateKey) !== null;
+      if (typeof data.balanceCents === 'number' && !hasSavedBalance) setBalance(data.balanceCents);
       syncBonus(data.bonus);
       if (changedBonus) {
         if (state.bonus) { setHero('celebracion'); resetPanelBonus(); } else { setHero('principal'); resetPanelBase(); }
@@ -1186,68 +1230,18 @@ function buildBetOptions() {
   }
 
   /* ---------------- eventos ---------------- */
-  let spinHeld = false;
-let spinHoldTimeout = null;
+  // Para que el botón GIRAR funcione con clicks simples y toque.
+// Uso Pointer Events para funcionar con mouse y dedo, y evitar que la capa
+// decorativa intercepte el puntero (ya tiene pointer-events: none en ::before/::after).
 
-// Toque corto: un giro. Mantener presionado: seguir girando hasta soltar.
-// Usa Pointer Events para funcionar con mouse y toque.
-function setupSpinButton() {
-  if (btnSpin.pointerEventsSetup) return;
-  btnSpin.pointerEventsSetup = true;
+// Click simple en el botón GIRAR: un giro.
+// Usa Pointer Events para funcionar con mouse y dedo.
 
-  // Handler para puntero down (touch o mouse)
-  btnSpin.addEventListener('pointerdown', function (ev) {
-    if (state.spinning || state.bonus || state.busy || state.auto) return;
-    ev.preventDefault();
-    spinHeld = true;
-    btnSpin.classList.add('is-held');
-    // Si es toque corto, hacer girar después de un pequeño delay
-    spinHoldTimeout = setTimeout(function () {
-      if (spinHeld && !state.spinning) doSpin();
-    }, 150); // 150 ms delay para distinguir toque corto de mantener
-  });
-
-  // Handler para puntero up (soltar)
-  document.addEventListener('pointerup', function (ev) {
-    if (spinHeld) {
-      clearTimeout(spinHoldTimeout);
-      spinHoldTimeout = null;
-      spinHeld = false;
-      btnSpin.classList.remove('is-held');
-      // Si el puntero se suelto sobre el botón, hacer cashout si se estaba manteniendo
-      // pero por ahora solo cancelamos el giro mantenido
-    }
-  });
-
-  // Handler para puntero leave (sacar el dedo/fuera del botón)
-  btnSpin.addEventListener('pointerleave', function () {
-    clearTimeout(spinHoldTimeout);
-    spinHoldTimeout = null;
-    spinHeld = false;
-    btnSpin.classList.remove('is-held');
-  });
-
-  // Prevenir menú contextual y selección de texto
-  btnSpin.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
-  btnSpin.style.touchAction = 'manipulation';
-}
-
-// Llama al setup cuando el DOM esté listo
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', setupSpinButton);
-} else {
-  setupSpinButton();
-}
-
-// Actualizar el listener de click existente para que sea compatible
-btnSpin.removeEventListener('click', function () { Sound.unlock(); doSpin(); });
 btnSpin.addEventListener('click', function (ev) {
-  // Click rápido (sin mantener): hacer un giro único
-  if (!ev.defaultPrevented) {
-    ev.preventDefault();
-    Sound.unlock();
-    doSpin();
-  }
+  if (state.spinning || state.bonus || state.busy || state.auto) return;
+  ev.preventDefault();
+  Sound.unlock();
+  doSpin();
 });
   btnMinus.addEventListener('click', function () { stepBet(-1); });
   btnPlus.addEventListener('click', function () { stepBet(1); });

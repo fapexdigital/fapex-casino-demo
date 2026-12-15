@@ -9147,7 +9147,8 @@ const currentBalanceCents = (userId) => ledger.userBalances(userId).totalCents;
 // Configuración (env permite timing corto en tests y k configurable).
 const CRASH_MULTI_WAIT_MS = (() => {
   const n = Number(process.env.CRASH_WAIT_MS);
-  return Number.isFinite(n) && n >= 20 ? Math.floor(n) : 7000;
+  // Por defecto 10 seg en lugar de 7 para dar más tiempo de apostar y configurar auto-cashout
+  return Number.isFinite(n) && n >= 20 ? Math.floor(n) : 10000;
 })();
 const CRASH_MULTI_CRASHED_MS = (() => {
   const n = Number(process.env.CRASH_CRASHED_MS);
@@ -9483,15 +9484,32 @@ function crashPlanBots(now) {
   const count = Math.max(1, CRASH_BOTS - Math.floor(Math.random() * Math.min(3, CRASH_BOTS)));
   const names = [...CRASH_BOT_NAMES].sort(() => Math.random() - 0.5).slice(0, count);
   const betChoices = [50, 100, 100, 200, 250, 500, 500, 1000, 1500, 2000];
-  const autoChoices = [120, 130, 140, 150, 150, 170, 180, 200, 200, 230, 260, 300, 400, 500];
+  const autoChoices = [...new Set([120, 130, 140, 150, 150, 170, 180, 200, 200, 230, 260, 300, 400, 500])];
   const windowMs = Math.max(10, CRASH_MULTI_WAIT_MS * 0.78);
-  return names.map((name) => ({
-    name,
-    placed: false,
-    betCents: betChoices[Math.floor(Math.random() * betChoices.length)],
-    autoX100: autoChoices[Math.floor(Math.random() * autoChoices.length)],
-    placeAt: now + 40 + Math.floor(Math.random() * windowMs),
-  }));
+  return names.map((name) => {
+    var baseAutoX100 = autoChoices[Math.floor(Math.random() * autoChoices.length)];
+    // Aplicar jitter ±5% (±0.05×) al auto-cashout para variar el comportamiento
+    // Usar hash del nombre para offset independiente por bot (misma semilla = distinto jitter por bot)
+    const botHash = name.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
+    const jitterBase = 1 + (Math.random() - 0.5) * 0.1; // -5% a +5%
+    // Aplicar offset determinista por bot dentro del jitter
+    const botJitter = 1 + ((botHash % 100) / 1000) * 0.02; // ±2% extra por bot
+    // Aplicar jitter independiente por bot: hash del nombre asegura que
+// dos bots con mismo objetivo base terminen en múltiplos distintos
+// y que los valores varíen entre rondas (nuevo Math.random() cada ronda)
+const botHash = name.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
+const botOffset = (botHash % 97) / 500 + 0.98; // 0.98 a 1.18,offset determinista por bot
+var autoX100 = Math.round(baseAutoX100 * jitterBase * botOffset);
+    // Asegurar límites mín/máx
+    autoX100 = Math.max(120, Math.min(500, autoX100));
+    return {
+      name,
+      placed: false,
+      betCents: betChoices[Math.floor(Math.random() * betChoices.length)],
+      autoX100,
+      placeAt: now + 40 + Math.floor(Math.random() * windowMs),
+    };
+  });
 }
 
 function crashEnterWaiting(now) {
@@ -9912,12 +9930,21 @@ async function handleCrashBet(req, res, user) {
   if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
   const autoCheck = crashValidateAutoCashout(parsed.body.autoCashoutX100);
   if (!autoCheck.ok) return ownGameError(res, 400, 'INVALID_BET', autoCheck.message);
+  // Aplicar pequeño jitter aleatorio cuando hay bots activos para evitar patrones exactos de 1.50×
+  let autoX100 = autoCheck.value;
+  if (CRASH_BOTS > 0) {
+    const step = 5; // 5 centésimas = 0.05× de variación
+    const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, o 1 step
+    autoX100 = autoCheck.value + jitter * step;
+    if (autoX100 < CRASH_AUTO_MIN_X100) autoX100 = CRASH_AUTO_MIN_X100;
+    if (autoX100 > CRASH_AUTO_MAX_X100) autoX100 = CRASH_AUTO_MAX_X100;
+  }
   if (Number(user.frozen) === 1) {
     return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
   }
 
   const betCents = parsed.body.betCents;
-  const autoX100 = autoCheck.value;
+  const finalAutoX100 = autoX100;
   const playerId = user.id;
 
   crashSyncPhase(Date.now());
@@ -9979,7 +10006,7 @@ async function handleCrashBet(req, res, user) {
           `INSERT INTO crash_bets (round_id, user_id, bet_cents, auto_cashout_x100, status, created_at, is_bot, bet_tx_id)
            VALUES (?, ?, ?, ?, 'placed', ?, 0, ?)`,
         )
-        .run(roundId, playerId, betCents, autoX100, new Date(afterBet).toISOString(), betTxId);
+        .run(roundId, playerId, betCents, finalAutoX100, new Date(afterBet).toISOString(), betTxId);
       betId = Number(info.lastInsertRowid);
     } catch (err) {
       console.error('[crash] no se pudo registrar la apuesta; rollback del bet:', err);
@@ -10006,7 +10033,7 @@ async function handleCrashBet(req, res, user) {
       name: maskEmail(user.email),
       isBot: false,
       betCents,
-      autoCashoutX100: autoX100,
+      autoCashoutX100: finalAutoX100,
       status: 'placed',
     });
     sendStateToUser(playerId);
@@ -10015,7 +10042,7 @@ async function handleCrashBet(req, res, user) {
       roundNumber: Number(round.round_number),
       betId,
       betCents,
-      autoCashoutX100: autoX100,
+      autoCashoutX100: finalAutoX100,
       status: 'placed',
       phase: 'waiting',
       phaseEndsAt: crashEngine.phaseEndsAt,
