@@ -9687,7 +9687,7 @@ body.rlt-track-mode .rlt-console-board .rlt-spin-col {
 @media (min-width:901px) and (max-height:840px){.rlt-readout{padding:4px 7px;gap:3px;}.rlt-result-ball{width:40px;height:40px;font-size:1.15rem;}.rlt-readout .rlt-total{padding:2px 6px;}.rlt-readout .rlt-total strong{font-size:.8rem;}.rlt-readout .rlt-breakdown{font-size:.62rem;padding:4px 6px;}}
 
 .rlt-console-top{grid-template-rows:minmax(0,1fr);}
-.rlt-wheel-wrap{height:clamp(210px,43dvh,350px);align-self:start;}
+.rlt-wheel-wrap{height:clamp(180px,50dvh,380px);align-self:start;}
 .rlt-side-left{position:relative;z-index:2;}
 @media (min-width:901px) and (max-height:840px){.rlt-console-top{height:clamp(150px,34dvh,240px);}.rlt-wheel-wrap{height:clamp(210px,43dvh,350px);}}
 @media (max-width:900px){.rlt-console-top{grid-template-rows:auto;height:auto;}.rlt-wheel-wrap{height:auto;align-self:center;}}
