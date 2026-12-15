@@ -72,7 +72,8 @@
     busy: false,
     auto: null,
     autoRunning: false,
-    selectedAuto: 25
+    selectedAuto: 25,
+    history: []
   };
   var animating = false;
 
@@ -92,6 +93,49 @@
     return v;
   }
   function saveBet() { try { localStorage.setItem(LS.bet, String(state.betCents)); } catch (e) {} }
+  // Historial de tiradas (máx 10 más recientes)
+  function renderHistory() {
+    var historyEl = $('aur-history');
+    var historyCount = $('aur-history-count');
+    if (!historyEl || !historyCount) return;
+    historyCount.textContent = 'HISTORIAL: ' + state.history.length + ' de 10';
+    state.history = state.history.slice(0, 10); // mantener solo las 10 más recientes
+    if (!state.history.length) {
+      var empty = document.createElement('li');
+      empty.className = 'muted small';
+      empty.textContent = 'Sin tiradas aún';
+      historyEl.appendChild(empty);
+      return;
+    }
+    state.history.forEach(function (h) {
+      var li = document.createElement('li');
+      li.className = 'aur-history-item' + (h.winCents > 0 ? ' is-win' : '');
+      var reelsSpan = document.createElement('span');
+      reelsSpan.className = 'aur-history-reels';
+      h.reels.forEach(function (id) {
+        var tok = AURORA.gems[id] || AURORA.symbols[id] || id;
+        var img = document.createElement('img');
+        img.className = 'aur-history-sym';
+        img.src = '/public/aurora/cut/' + tok + '.png';
+        img.alt = tok;
+        img.width = 20;
+        img.height = 20;
+        reelsSpan.appendChild(img);
+      });
+      var detail = document.createElement('span');
+      detail.className = 'aur-history-detail';
+      var time = new Date(h.at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      var mode = h.mode || 'base';
+      detail.textContent = mode + ' · ' + (h.winCents > 0 ? 'ganó ' + money(h.winCents) : 'sin premio') + ' · ' + time;
+      li.appendChild(reelsSpan);
+      li.appendChild(detail);
+      historyEl.appendChild(li);
+    });
+  }
+  function addHistory(p) {
+    state.history.unshift({ reels: p.reels, winCents: p.winCents, mode: p.mode || 'base', at: new Date() });
+    renderHistory();
+  }
   function activeBetCents() { return state.bonus ? state.bonus.betCents : state.betCents; }
   function clampBet(v) { return Math.max(MIN_BET, Math.min(MAX_BET, v)); }
   function fmtMult(n) { return '×' + String(n); }
