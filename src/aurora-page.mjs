@@ -223,12 +223,15 @@ export function renderAuroraPage({ user, game, bonus, money, recent }) {
         <button class="aur-buy" id="aur-buy" type="button"${bonusActive ? ' disabled aria-disabled="true"' : ''}><span class="buy-ico">${BUY_SVG}</span><span class="buy-txt"><span class="buy-cap">COMPRAR BONUS</span><span class="buy-val">100×</span></span></button>
       </div>
     </div>
-    <footer class="aur-foot" id="aur-foot">
-      <ul class="aur-history-list" id="aur-history-list">
-        <li class="muted small" id="aur-history-empty">Sin tiradas aún</li>
-      </ul>
-    </footer>
   </footer>
+
+  <section class="aur-history-panel" id="aur-history-panel" aria-label="Historial de tiradas">
+    <div class="aur-history-head"><span>HISTORIAL</span><span class="aur-history-count" id="aur-history-count">0 de 10</span></div>
+    <ul class="aur-history-list" id="aur-history-list">
+      <li class="aur-history-empty muted small" id="aur-history-empty">Sin tiradas aún</li>
+    </ul>
+    <div class="aur-build">build historial-1</div>
+  </section>
 
   <div class="aur-toast" id="aur-toast" role="alert" hidden></div>
 

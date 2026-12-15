@@ -16837,3 +16837,20 @@ body.aur-body .wrap-bare { display: block; }
   .aur-finish-row b { font-size: 24px; }
   .aur-finish-row.big b { font-size: 34px; }
 }
+
+/* Aurora — historial de tiradas (build historial-1). Panel overlay encima de
+   la barra de controles, con scroll propio; no cambia el layout del juego. */
+.aur-history-panel{position:absolute;left:12px;bottom:calc(var(--aur-foot-h,84px) + 10px);z-index:8;width:min(308px,44vw);max-height:min(264px,38vh);display:flex;flex-direction:column;padding:8px 10px;border-radius:14px;background:linear-gradient(180deg,rgba(10,24,34,.88),rgba(4,12,18,.94));border:1px solid rgba(243,201,105,.28);box-shadow:0 10px 28px rgba(0,0,0,.42);color:#f7f0df;font-size:12px}
+.aur-history-head{display:flex;justify-content:space-between;align-items:center;letter-spacing:.14em;font-weight:800;font-size:11px;color:#f6d27a;padding-bottom:6px;border-bottom:1px solid rgba(243,201,105,.18)}
+.aur-history-count{letter-spacing:0;font-weight:700;color:#a9bfc2}
+.aur-history-list{list-style:none;margin:0;padding:6px 0 2px;overflow-y:auto;max-height:196px;scrollbar-width:thin}
+.aur-history-empty{color:#a9bfc2;padding:4px 2px}
+.aur-history-item{display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid rgba(255,255,255,.06)}
+.aur-history-item:last-child{border-bottom:0}
+.aur-history-item.is-win .aur-history-detail{color:#ffe4a6;font-weight:700}
+.aur-history-symbols{display:inline-flex;align-items:center;gap:2px;flex:none;min-width:52px}
+.aur-history-sym{width:20px;height:20px;object-fit:contain}
+.aur-history-orb{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 3px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff3cc,#e2ae4d);color:#3a2403;font-size:10px;font-weight:800}
+.aur-history-detail{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#d8e6e4}
+.aur-build{padding-top:5px;font-size:10px;color:rgba(169,191,194,.75);text-align:right}
+@media (max-width:640px){.aur-history-panel{left:8px;width:min(238px,58vw);max-height:min(196px,32vh);font-size:11px}.aur-history-list{max-height:132px}.aur-history-symbols{min-width:40px}.aur-history-sym{width:16px;height:16px}}

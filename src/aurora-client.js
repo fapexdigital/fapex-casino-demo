@@ -4,14 +4,6 @@
 (function () {
   'use strict';
   var BOOT = window.__AURORA_BOOT__ || {};
-  // FIX CRÍTICO: Asegurar que window.__AURORA_BOOT__ tenga valores por defecto
-  // si el servidor no los envía, para que los controles no se bloqueen
-  BOOT.initialBetCents = BOOT.initialBetCents || MIN_BET;
-  BOOT.auto = BOOT.auto !== undefined ? BOOT.auto : false;
-  BOOT.spinning = BOOT.spinning !== undefined ? BOOT.spinning : false;
-  BOOT.bonus = BOOT.bonus !== undefined ? BOOT.bonus : false;
-  BOOT.busy = BOOT.busy !== undefined ? BOOT.busy : false;
-  BOOT.prevMultiplier = BOOT.prevMultiplier !== undefined ? BOOT.prevMultiplier : 1;
   var CFG = BOOT.config || {};
   var SYM_FILE = {
     cuarzo: 'cuarzo', zafiro: 'zafiro', topacio: 'topacio', turquesa: 'turquesa',
@@ -70,60 +62,24 @@
   var autoOptBtns = Array.prototype.slice.call(document.querySelectorAll('.aur-auto-opt'));
   var autoTurboChk = $('aur-auto-turbo-chk');
 
-  var savedStateKey = 'aurora-saved-state';
+  // Estado del cliente: se restaura desde el BOOT que manda el servidor
+  // (balanceCents, bonus, config, names). La apuesta y el turbo se recuerdan
+  // en localStorage (loadBet/loadBool); el saldo NUNCA sale de localStorage.
+  var state = {
+    balanceCents: Number(BOOT.balanceCents) || 0,
+    bonus: BOOT.bonus && BOOT.bonus.active ? BOOT.bonus : null,
+    betCents: BOOT.bonus && BOOT.bonus.active ? Number(BOOT.bonus.betCents) || 100 : loadBet(),
+    spinning: false,
+    busy: false,
+    auto: null,
+    autoRunning: false,
+    turbo: loadBool(LS.turbo, false),
+    ante: false,
+    history: [],
+    selectedAuto: 25,
+    prevMultiplier: BOOT.bonus && BOOT.bonus.active ? Math.max(1, Number(BOOT.bonus.mult) || 1) : 1
+  };
 
-// Inicializar state.history como array vacío (seguridad)
-state.history = state.history || [];
-
-// Asegurar que todo el estado venga del BOOT del servidor (previene controles rotos)
-// Si el servidor no provee valores, usamos seguros por defecto
-state.spinning = BOOT.spinning || false;
-state.auto = BOOT.auto || false;
-state.bonus = BOOT.bonus || false;
-state.busy = BOOT.busy || false;
-state.betCents = BOOT.initialBetCents || MIN_BET;
-state.autoCount = BOOT.autoCount || 0;
-state.prevMultiplier = BOOT.prevMultiplier || 1;
-
-// Cargar estado guardado del localStorage.
- // Esta función es la fuente principal de balance: si hay un balance guardado
- // en localStorage, se usa en lugar del valor que envíe el server (evita que
- // un server con balance demo 0 borre el balance real del usuario al recargar).
- function loadSavedState() {
-   try {
-     const saved = localStorage.getItem(savedStateKey);
-     if (saved) {
-       const parsed = JSON.parse(saved);
-       // Solo restaurar balance y configuraciones si el server no provee uno activo
-       if (parsed.balanceCents != null && Number.isInteger(parsed.balanceCents)) {
-         // Prioridad: localStorage sobre server
-         state.balanceCents = Number(parsed.balanceCents);
-       }
-       if (parsed.turbo !== undefined) {
-         state.turbo = Boolean(parsed.turbo);
-       }
-       if (parsed.ante !== undefined) {
-         state.ante = Boolean(parsed.ante);
-       }
-     }
-   } catch (e) {}
- }
-
-// Guardar estado actual en localStorage cada vez que cambia el balance
- function saveStateToLocalStorage() {
-   try {
-     const toSave = {
-       balanceCents: state.balanceCents,
-       turbo: state.turbo,
-       ante: state.ante
-     };
-     localStorage.setItem(savedStateKey, JSON.stringify(toSave));
-   } catch (e) {}
- }
-
-// Cargar estado guardado al iniciar
- // Siempre corremos esto primero para que el localStorage tenga prioridad
- loadSavedState();
   var animating = false;
 
   /* ---------------- utilidades ---------------- */
@@ -142,58 +98,84 @@ state.prevMultiplier = BOOT.prevMultiplier || 1;
     return v;
   }
   function saveBet() { try { localStorage.setItem(LS.bet, String(state.betCents)); } catch (e) {} }
-  // Historial de tiradas (máx 10 más recientes)
-  function renderHistory() {
-    var historyEl = $('aur-history');
-    var historyCount = $('aur-history-count');
-    if (!historyEl || !historyCount) return;
-    // Limpiar contenido previo para evitar duplicados
-    historyEl.innerHTML = '';
-    // Asegurar que el historial sea visible en pantalla (no oculto por controles)
-    if (historyEl) {
-      historyEl.style.display = 'block';
-      historyEl.style.overflow = 'auto';
-      historyEl.style.maxHeight = '200px';
-      historyEl.style.position = 'relative';
-      historyEl.style.top = '0';
-      historyEl.style.left = '0';
+  // Historial de tiradas (máx 10, la más nueva primero). El panel vive en
+  // aurora-page.mjs con IDs aur-history-list / aur-history-count /
+  // aur-history-empty; acá solo se renderiza.
+  function historySymbols(p) {
+    // El server manda finalGrid (30 tokens) y frames[].wins[].symbol;
+    // no manda "reels". Mostramos los símbolos que pagaron, o la primera
+    // fila de la grilla final si no hubo premio.
+    var wins = [];
+    if (p && Array.isArray(p.frames)) {
+      p.frames.forEach(function (f) {
+        (f.wins || []).forEach(function (w) { if (w.symbol && wins.indexOf(w.symbol) < 0) wins.push(w.symbol); });
+      });
     }
-    historyCount.textContent = 'HISTORIAL: ' + state.history.length + ' de 10';
-    state.history = state.history.slice(0, 10); // mantener solo las 10 más recientes
+    if (wins.length) return wins.slice(0, 6);
+    var grid = (p && (p.finalGrid || p.reels)) || [];
+    return grid.slice(0, 6);
+  }
+  function renderHistory() {
+    var listEl = $('aur-history-list');
+    var countEl = $('aur-history-count');
+    if (!listEl) return;
+    state.history = state.history.slice(0, 10);
+    if (countEl) countEl.textContent = state.history.length + ' de 10';
+    listEl.innerHTML = '';
     if (!state.history.length) {
       var empty = document.createElement('li');
-      empty.className = 'muted small';
+      empty.className = 'aur-history-empty muted small';
+      empty.id = 'aur-history-empty';
       empty.textContent = 'Sin tiradas aún';
-      historyEl.appendChild(empty);
+      listEl.appendChild(empty);
       return;
     }
     state.history.forEach(function (h) {
       var li = document.createElement('li');
       li.className = 'aur-history-item' + (h.winCents > 0 ? ' is-win' : '');
-      var reelsSpan = document.createElement('span');
-      reelsSpan.className = 'aur-history-reels';
-      h.reels.forEach(function (id) {
-        var tok = AURORA.gems[id] || AURORA.symbols[id] || id;
+      var syms = document.createElement('span');
+      syms.className = 'aur-history-symbols';
+      h.symbols.forEach(function (id) {
+        if (typeof id === 'string' && id.indexOf('orbe:') === 0) {
+          var orb = document.createElement('span');
+          orb.className = 'aur-history-orb';
+          orb.textContent = '×' + id.slice(5);
+          orb.title = 'Orbe multiplicador ×' + id.slice(5);
+          syms.appendChild(orb);
+          return;
+        }
+        var file = SYM_FILE[id];
+        if (!file) return;
         var img = document.createElement('img');
         img.className = 'aur-history-sym';
-        img.src = '/public/aurora/cut/' + tok + '.png';
-        img.alt = tok;
+        img.src = '/public/aurora/cut/' + file + '.png';
+        img.alt = SYM_NAME[id] || id;
+        img.title = SYM_NAME[id] || id;
         img.width = 20;
         img.height = 20;
-        reelsSpan.appendChild(img);
+        syms.appendChild(img);
       });
       var detail = document.createElement('span');
       detail.className = 'aur-history-detail';
       var time = new Date(h.at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      var mode = h.mode || 'base';
-      detail.textContent = mode + ' · ' + (h.winCents > 0 ? 'ganó ' + money(h.winCents) : 'sin premio') + ' · ' + time;
-      li.appendChild(reelsSpan);
+      var modeLabel = h.mode === 'free' ? 'gratis' : 'base';
+      detail.textContent = modeLabel + ' · apuesta ' + money(h.betCents || 0) + ' · ' +
+        (h.winCents > 0 ? 'ganó ' + money(h.winCents) : 'sin premio') + ' · ' + time;
+      li.appendChild(syms);
       li.appendChild(detail);
-      historyEl.appendChild(li);
+      listEl.appendChild(li);
     });
   }
   function addHistory(p) {
-    state.history.unshift({ reels: p.reels, winCents: p.winCents, mode: p.mode || 'base', at: new Date() });
+    if (!p) return;
+    state.history.unshift({
+      symbols: historySymbols(p),
+      betCents: Number(p.betCents) || state.betCents,
+      winCents: Number(p.winCents) || 0,
+      mode: p.mode || 'base',
+      at: new Date()
+    });
+    state.history = state.history.slice(0, 10);
     renderHistory();
   }
   function activeBetCents() { return state.bonus ? state.bonus.betCents : state.betCents; }
@@ -206,7 +188,6 @@ state.prevMultiplier = BOOT.prevMultiplier || 1;
       balanceEls[i].textContent = money(cents);
       balanceEls[i].dataset.balanceCents = String(cents);
     }
-    saveStateToLocalStorage();
   }
 
   var toastTimer = null;
@@ -1238,10 +1219,8 @@ function buildBetOptions() {
       if (!res.ok) return;
       var data = await res.json();
       var changedBonus = JSON.stringify(state.bonus || null) !== JSON.stringify(data.bonus || null);
-      // Solo setear balance del server si no hay uno guardado en localStorage
-      // (evita que el server con balance demo 0 borre el balance real del usuario)
-      var hasSavedBalance = localStorage.getItem(savedStateKey) !== null;
-      if (typeof data.balanceCents === 'number' && !hasSavedBalance) setBalance(data.balanceCents);
+      // El saldo siempre sale del servidor.
+      if (typeof data.balanceCents === 'number') setBalance(data.balanceCents);
       syncBonus(data.bonus);
       if (changedBonus) {
         if (state.bonus) { setHero('celebracion'); resetPanelBonus(); } else { setHero('principal'); resetPanelBase(); }
@@ -1344,6 +1323,7 @@ btnSpin.addEventListener('click', function (ev) {
     setCascade(0);
     updateUI();
     setBalance(state.balanceCents);
+    renderHistory();
     // Sonido: reflejar preferencia guardada
     updateUI();
     refreshState(true);
@@ -1359,6 +1339,8 @@ btnSpin.addEventListener('click', function (ev) {
   window.__aurora = {
     state: state,
     spin: doSpin,
+    addHistory: addHistory,
+    renderHistory: renderHistory,
     refresh: refreshState,
     sound: Sound
   };
