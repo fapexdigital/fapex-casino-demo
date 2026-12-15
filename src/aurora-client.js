@@ -753,6 +753,8 @@
       var data = await requestSpin();
       if (typeof data.balanceCents === 'number') setBalance(data.balanceCents);
       await animateSpin(data);
+      // Si no hay premio, resetear el multiplicador para que no se quede visible "SIN PREMIO"
+      if (data.winCents <= 0) setMult(1, false);
       syncBonus(data.bonus);
       if (!data.bonus) updateUI();
       ok = true;
