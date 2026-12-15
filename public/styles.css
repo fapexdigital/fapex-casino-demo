@@ -6531,7 +6531,7 @@ main.wrap:has(.crash-shell) {
   }
 
   .crash-overlay {
-    padding: 0 84px;
+    padding: 0 40px;
   }
 
   .crash-mobile-aviso {

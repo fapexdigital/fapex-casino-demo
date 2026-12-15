@@ -4692,7 +4692,7 @@ function pageCrash(user) {
 
   function reflectLastWin(h) {
     if (!h) return;
-    if (h.status === 'cashed_out') setStat(lastWinEl, '+' + money(h.payoutCents), 'is-pos');
+    if (h.status === 'cashed_out') setStat(lastWinEl, '+' + money(h.payoutCents - h.betCents), 'is-pos');
     else setStat(lastWinEl, '−' + money(h.betCents), 'is-neg');
   }
 
