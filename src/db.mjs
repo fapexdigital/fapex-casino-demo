@@ -247,6 +247,44 @@ const GAME_SCHEMA = `
   );
 
   CREATE INDEX IF NOT EXISTS idx_roulette_player ON roulette_spins(player_id, id DESC);
+
+  -- Aurora Reina: estado persistente de los giros gratis por jugador. Una fila
+  -- por jugador mientras haya bonus activo (spins_left > 0); al terminar se borra.
+  CREATE TABLE IF NOT EXISTS aurora_bonus (
+    user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    spins_left      INTEGER NOT NULL DEFAULT 0 CHECK (spins_left >= 0),
+    mult            INTEGER NOT NULL DEFAULT 0 CHECK (mult >= 0),
+    bet_cents       INTEGER NOT NULL CHECK (bet_cents > 0),
+    ante            INTEGER NOT NULL DEFAULT 0 CHECK (ante IN (0, 1)),
+    total_win_cents INTEGER NOT NULL DEFAULT 0 CHECK (total_win_cents >= 0),
+    source          TEXT NOT NULL DEFAULT 'natural' CHECK (source IN ('natural', 'buy')),
+    round_id        TEXT,
+    bet_tx_id       TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+  );
+
+  -- Historial de tiradas de Aurora Reina (informativo, como roulette_spins).
+  CREATE TABLE IF NOT EXISTS aurora_spins (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mode               TEXT NOT NULL CHECK (mode IN ('base', 'free')),
+    bet_cents          INTEGER NOT NULL,
+    charged_cents      INTEGER NOT NULL DEFAULT 0,
+    win_cents          INTEGER NOT NULL DEFAULT 0,
+    multiplier         INTEGER NOT NULL DEFAULT 1,
+    orb_sum            INTEGER NOT NULL DEFAULT 0,
+    max_scatters       INTEGER NOT NULL DEFAULT 0,
+    cascades           INTEGER NOT NULL DEFAULT 0,
+    free_spins_left    INTEGER,
+    bonus_total_cents  INTEGER,
+    bet_tx_id          TEXT,
+    win_tx_id          TEXT,
+    round_id           TEXT,
+    created_at         TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_aurora_spins_player ON aurora_spins(player_id, id DESC);
 `;
 
 function ensureGameSchema(db) {

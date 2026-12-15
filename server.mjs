@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { openDatabase } from './src/db.mjs';
+import { renderAuroraPage } from './src/aurora-page.mjs';
 import { createLedger, WalletError } from './src/ledger.mjs';
 import { loadWalletSecret, verifySignature, signBody, okResponse, errorResponse } from './src/wallet.mjs';
 import {
@@ -22,6 +23,35 @@ import {
   payoutFor,
   validateBet,
 } from './src/own-game.mjs';
+import {
+  GAME_ID as AURORA_GAME_ID,
+  GAME_NAME as AURORA_GAME_NAME,
+  GAME_PROVIDER as AURORA_GAME_PROVIDER,
+  GAME_RTP_ENV as AURORA_RTP_ENV,
+  MIN_BET_CENTS as AURORA_MIN_BET,
+  MAX_BET_CENTS as AURORA_MAX_BET,
+  MAX_WIN_MULTIPLIER as AURORA_MAX_WIN_MULT,
+  BUY_BONUS_MULT as AURORA_BUY_MULT,
+  FREE_SPINS_AWARD as AURORA_FREE_SPINS,
+  RETRIGGER_SPINS as AURORA_RETRIGGER,
+  SCATTER_TRIGGER as AURORA_SCATTER_TRIGGER,
+  ANTE_NUM as AURORA_ANTE_NUM,
+  ANTE_DEN as AURORA_ANTE_DEN,
+  ANTE_SCATTER_MULT as AURORA_ANTE_SCATTER_MULT,
+  DEFAULT_RTP as AURORA_DEFAULT_RTP,
+  GEM_IDS as AURORA_GEM_IDS,
+  SYMBOL_META as AURORA_SYMBOL_META,
+  ORB_TABLE as AURORA_ORB_TABLE,
+  SCATTER_ID as AURORA_SCATTER_ID,
+  resolveRtp as resolveAuroraRtp,
+  createGame as createAuroraGame,
+  validateBet as validateAuroraBet,
+  anteBetCents as auroraAnteBetCents,
+  buyBonusCostCents as auroraBuyBonusCostCents,
+  playBaseSpin as auroraPlayBaseSpin,
+  playFreeSpin as auroraPlayFreeSpin,
+  orbValueOf as auroraOrbValue,
+} from './src/aurora-reina.mjs';
 import {
   GAME_ID as CRASH_GAME_ID,
   GAME_NAME as CRASH_GAME_NAME,
@@ -157,6 +187,41 @@ const OWN_GAME_TEST_FORCE_REELS = (() => {
   }
   return parts;
 })();
+
+// Juego propio "Aurora Reina" (slot 6×5 con cascada). El RTP sale de
+// AURORA_RTP (default 0.965); la tabla de pagos y el peso del scatter vienen
+// calibrados por Monte Carlo en src/aurora-reina.mjs.
+const AURORA_RTP_CFG = resolveAuroraRtp(process.env.AURORA_RTP);
+if (AURORA_RTP_CFG.warning) console.warn(`  Aviso: ${AURORA_RTP_CFG.warning}`);
+const AURORA = createAuroraGame(AURORA_RTP_CFG.rtp);
+
+// Hooks SOLO para tests de integración / verificación visual de Aurora Reina.
+// Sin AURORA_TEST_HOOKS=1 no hacen absolutamente nada.
+const AURORA_TEST_HOOKS = process.env.AURORA_TEST_HOOKS === '1';
+const AURORA_TEST_FAIL_WIN = AURORA_TEST_HOOKS && process.env.AURORA_TEST_FAIL_WIN === '1';
+
+// Grilla forzada: 30 tokens separados por coma en orden de lectura (fila 0
+// arriba, de izquierda a derecha). Tokens: id de gema, "guardiana" u
+// "orbe:<valor>" (ej. orbe:25).
+function parseAuroraForcedGrid(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const parts = text.split(',').map((s) => s.trim());
+  if (parts.length !== AURORA.cells) {
+    console.warn(`  Aviso: grilla forzada de Aurora inválida (${parts.length} celdas, se esperaban ${AURORA.cells}); se ignora.`);
+    return null;
+  }
+  const orbValues = new Set(AURORA_ORB_TABLE.map((o) => o.value));
+  for (const p of parts) {
+    if (p === AURORA_SCATTER_ID || AURORA_GEM_IDS.includes(p)) continue;
+    if (p.startsWith('orbe:') && orbValues.has(Number(p.slice(5))) && /^\d+$/.test(p.slice(5))) continue;
+    console.warn(`  Aviso: token inválido en grilla forzada de Aurora: ${JSON.stringify(p)}; se ignora.`);
+    return null;
+  }
+  return parts;
+}
+const AURORA_TEST_FORCE_GRID = AURORA_TEST_HOOKS ? parseAuroraForcedGrid(process.env.AURORA_TEST_FORCE_GRID) : null;
+const AURORA_TEST_FORCE_FREE_GRID = AURORA_TEST_HOOKS ? parseAuroraForcedGrid(process.env.AURORA_TEST_FORCE_FREE_GRID) : null;
 
 // Hooks SOLO para los tests de integración de Crash y Ruleta (mismo patrón que
 // OWN_GAME_TEST_HOOKS). Sin las variables en 1 no hacen absolutamente nada.
@@ -567,7 +632,7 @@ function adminNav(active = '') {
   </nav>`;
 }
 
-function layout({ title, user, body, bare = false, active = '' }) {
+function layout({ title, user, body, bare = false, active = '', bodyClass = '' }) {
   return `<!doctype html>
 <html lang="es">
 <head>
@@ -605,7 +670,7 @@ function layout({ title, user, body, bare = false, active = '' }) {
     })();
   </script>
 </head>
-<body${bare ? ' class="is-bare"' : ''}>
+<body${bare || bodyClass ? ` class="${[bare ? 'is-bare' : '', bodyClass].filter(Boolean).join(' ')}"` : ''}>
   <a class="skip-link" href="#main">Saltar al contenido</a>
   ${bare ? '' : topbar(user, active)}
   <main class="wrap${bare ? ' wrap-bare' : ''}" id="main">${body}</main>
@@ -826,14 +891,17 @@ function ownGamesShowcase() {
   <div class="section-head" id="juegos-propios">
     <div>
       <p class="eyebrow">Hechos en casa</p>
-      <h2>Juegos propios <span class="count">3</span></h2>
+      <h2>Juegos propios <span class="count">4</span></h2>
     </div>
     <span class="muted small">Saldo real de la demo · wallet API firmado · resultados del servidor</span>
   </div>
   <div class="own-cards">
     <a class="own-card" href="/juego" aria-label="Jugar Frutas 3x3 con saldo real de la demo">
-      <span class="own-card-art own-card-art-frutas" aria-hidden="true">
-        ${symbolImg('cereza', 44)}${symbolImg('campana', 54)}${symbolImg('uva', 44)}
+      <span class="own-card-art own-card-art-cover own-card-cover-frutas" aria-hidden="true">
+        <img class="own-card-art-bg own-card-art-bg-frutas" src="/public/own-covers/frutas-preview.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
+        <span class="own-card-art-shade own-card-art-shade-frutas" aria-hidden="true"></span>
+        <img class="own-card-art-title own-card-art-title-frutas" src="/public/own-covers/frutas-title.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
+        <span class="own-card-art-tag">×20</span>
       </span>
       <span class="own-card-top">
         <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
@@ -883,6 +951,25 @@ function ownGamesShowcase() {
       <span class="own-card-meta">
         <span class="chip">RTP ${ruletaRtp} %</span>
         <span class="chip">37 números</span>
+      </span>
+      <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
+    </a>
+
+    <a class="own-card" href="/aurora" aria-label="Jugar Aurora Reina con saldo real de la demo">
+      <span class="own-card-art own-card-art-cover own-card-cover-aurora" aria-hidden="true">
+        <img class="own-card-art-bg own-card-art-bg-aurora" src="/public/own-covers/aurora-preview.png" alt="" width="1366" height="650" loading="lazy" decoding="async" />
+        <span class="own-card-art-shade own-card-art-shade-aurora" aria-hidden="true"></span>
+        <span class="own-card-art-tag">15.000×</span>
+      </span>
+      <span class="own-card-top">
+        <span class="badge badge-gold">${icon('sparkle')} Juego propio</span>
+        <span class="badge badge-green">${icon('wallet')} Saldo real</span>
+      </span>
+      <h3>Aurora Reina</h3>
+      <p class="muted small">Slot 6×5 con cascada: 8+ gemas iguales pagan, los orbes multiplican y 4 guardianas despiertan 12 tiradas gratis.</p>
+      <span class="own-card-meta">
+        <span class="chip">RTP ${(AURORA.rtp * 100).toFixed(2).replace('.', ',')} %</span>
+        <span class="chip">6×5 · cascada</span>
       </span>
       <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
     </a>
@@ -1180,11 +1267,47 @@ function pageOwnGame(user) {
   const reelHtml = initialReels
     .map((id) => {
       const s = OWN_GAME.table.find((t) => t.id === id);
-      return `<div class="own-reel" data-reel="${escapeHtml(id)}" data-symbol="${escapeHtml(id)}">
-          <span class="own-reel-sym" role="img" aria-label="${escapeHtml(s.name)}"><img src="/public/symbols/${escapeHtml(id)}.svg" alt="" width="112" height="112" draggable="false" /></span>
+      return `<div class="own-reel" data-reel="${escapeHtml(id)}" data-symbol="${escapeHtml(id)}" role="img" aria-label="${escapeHtml(s.name)}">
+          <div class="own-reel-strip" aria-hidden="true">
+            <div class="own-reel-cell" data-id="${escapeHtml(id)}"><img src="/public/symbols/${escapeHtml(id)}.svg" alt="" width="112" height="112" draggable="false" /></div>
+          </div>
         </div>`;
     })
     .join('');
+  const bulbs = (n) => Array.from({ length: n }, (_, k) => `<i style="--i:${k}"></i>`).join('');
+  const soundBtnHtml = `<button type="button" class="own-tool own-sound-btn" aria-label="Silenciar sonidos" aria-pressed="true" title="Sonido activado · clic para silenciar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.2v5.6h3.7l4.6 3.7V5.5L7.7 9.2H4z" fill="currentColor"/><path class="own-snd-wave" d="M15.4 8.7c1.2 1 1.2 5.6 0 6.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path class="own-snd-wave" d="M18.1 6.2c2.5 2.2 2.5 9.4 0 11.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path class="own-snd-slash" d="M5 5l14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>`;
+  const fsBtnHtml = `<button type="button" class="own-tool own-fs-btn" aria-label="Pantalla completa" aria-pressed="false" title="Pantalla completa">${icon('fullscreen')}</button>`;
+  /* Diseño portada: cresta barroca, volutas laterales y gradientes oro/cian compartidos. */
+  const ownSvgDefs = `<svg class="own-svg-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs>
+    <linearGradient id="ownGoldV" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff6cf"/><stop offset="0.35" stop-color="#ffd76b"/><stop offset="0.7" stop-color="#d9961f"/><stop offset="1" stop-color="#7a4a08"/></linearGradient>
+    <linearGradient id="ownGoldH" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff0b8"/><stop offset="0.5" stop-color="#e0a12a"/><stop offset="1" stop-color="#8a5410"/></linearGradient>
+    <radialGradient id="ownGem" cx="0.4" cy="0.35" r="0.75"><stop offset="0" stop-color="#ffffff"/><stop offset="0.35" stop-color="#8ff0ff"/><stop offset="1" stop-color="#1477c9"/></radialGradient>
+  </defs></svg>`;
+  const ownCrestSvg = `<svg viewBox="0 0 200 66" aria-hidden="true" focusable="false">
+    <path d="M62 58 C 46 62, 28 58, 20 46 C 14 36, 18 24, 28 22 C 37 20, 44 28, 40 36 C 37 42, 28 41, 28 34" fill="none" stroke="url(#ownGoldV)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M138 58 C 154 62, 172 58, 180 46 C 186 36, 182 24, 172 22 C 163 20, 156 28, 160 36 C 163 42, 172 41, 172 34" fill="none" stroke="url(#ownGoldV)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M100 60 C 84 54, 60 44, 48 30 C 66 30, 88 42, 100 60 Z" fill="url(#ownGoldV)" stroke="#6b3f08" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M100 60 C 116 54, 140 44, 152 30 C 134 30, 112 42, 100 60 Z" fill="url(#ownGoldV)" stroke="#6b3f08" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M100 58 C 82 46, 72 28, 76 12 C 90 22, 98 40, 100 58 Z" fill="url(#ownGoldV)" stroke="#6b3f08" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M100 58 C 118 46, 128 28, 124 12 C 110 22, 102 40, 100 58 Z" fill="url(#ownGoldV)" stroke="#6b3f08" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M100 58 C 90 40, 92 18, 100 4 C 108 18, 110 40, 100 58 Z" fill="url(#ownGoldV)" stroke="#6b3f08" stroke-width="1.4" stroke-linejoin="round"/>
+    <rect x="58" y="55" width="84" height="9" rx="4.5" fill="url(#ownGoldH)" stroke="#6b3f08" stroke-width="1.2"/>
+    <circle cx="100" cy="54" r="6.2" fill="url(#ownGem)" stroke="#ffe9a8" stroke-width="1.6"/>
+    <circle cx="98" cy="52" r="1.7" fill="#ffffff" opacity=".9"/>
+    <circle cx="100" cy="4" r="3.2" fill="#fff3c4" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="76" cy="11.5" r="2.6" fill="#ffe08a" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="124" cy="11.5" r="2.6" fill="#ffe08a" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="48" cy="30" r="2.8" fill="#ffe08a" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="152" cy="30" r="2.8" fill="#ffe08a" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="28" cy="22" r="3" fill="#fff3c4" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="172" cy="22" r="3" fill="#fff3c4" stroke="#8a5410" stroke-width="1"/>
+  </svg>`;
+  const ownOrnSvg = `<svg viewBox="0 0 40 110" aria-hidden="true" focusable="false">
+    <path d="M34 8 C 14 12, 6 28, 16 42 C 23 51, 36 48, 36 38 C 36 30, 26 28, 23 35 C 21 40, 26 44, 29 41" fill="none" stroke="url(#ownGoldV)" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M18 54 C 38 60, 40 82, 26 96 C 14 108, 2 96, 6 84 C 9 76, 20 76, 21 85" fill="none" stroke="url(#ownGoldV)" stroke-width="5.5" stroke-linecap="round"/>
+    <circle cx="34" cy="8" r="3.6" fill="#fff3c4" stroke="#8a5410" stroke-width="1"/>
+    <circle cx="18" cy="54" r="3.2" fill="#ffe08a" stroke="#8a5410" stroke-width="1"/>
+  </svg>`;
 
   const body = `
   <section class="casino-head own-head">
@@ -1205,6 +1328,9 @@ function pageOwnGame(user) {
         <span class="balance-label">Saldo real</span>
         <strong id="game-balance" class="num" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong>
       </div>
+      <div class="own-tools own-tools-head" role="group" aria-label="Opciones de juego">
+        ${soundBtnHtml}${fsBtnHtml}
+      </div>
       <span class="badge18">+18</span>
     </div>
   </section>
@@ -1218,21 +1344,40 @@ function pageOwnGame(user) {
   </div>
 
   <div class="own-layout">
-    <section class="card own-stage">
-      <div class="own-machine">
-        <div class="own-machine-top" aria-hidden="true">
-          <span class="own-lights">${'<i></i>'.repeat(5)}</span>
-          <span class="own-machine-title">FRUTAS <em>3×3</em></span>
-          <span class="own-lights">${'<i></i>'.repeat(5)}</span>
-        </div>
-        <div class="own-window">
-          <div class="own-reels" id="reels" aria-live="polite">${reelHtml}</div>
-          <div class="own-payline" aria-hidden="true"></div>
-        </div>
-        <div class="own-machine-base" aria-hidden="true">
-          <span class="own-vent"></span>
-          <span class="own-machine-brand"><em>LÍNEA DE PAGO</em> · ${escapeHtml(BRAND.short)} ${escapeHtml(BRAND.short2)}</span>
-          <span class="own-vent"></span>
+    <section class="card own-stage" id="own-stage">
+      ${ownSvgDefs}
+      <button type="button" class="own-fs-exit" id="own-fs-exit" hidden>Salir</button>
+      <div class="own-tools own-tools-stage" role="group" aria-label="Opciones de juego">
+        <span class="own-balance-wrap"><span class="own-balance-lbl">Saldo</span><strong class="own-balance num" data-balance-cents="${user.balance_cents}">${money(user.balance_cents)}</strong></span>
+        ${soundBtnHtml}${fsBtnHtml}
+      </div>
+
+      <div class="own-machine-wrap">
+        <div class="own-machine" id="own-machine">
+          <span class="own-orn own-orn-l" aria-hidden="true">${ownOrnSvg}</span>
+          <span class="own-orn own-orn-r" aria-hidden="true">${ownOrnSvg}</span>
+          <span class="own-crest" aria-hidden="true">${ownCrestSvg}</span>
+          <span class="own-bulbs own-bulbs-top-l" aria-hidden="true">${bulbs(5)}</span>
+          <span class="own-bulbs own-bulbs-top-r" aria-hidden="true">${bulbs(5)}</span>
+          <span class="own-bulbs own-bulbs-bottom" aria-hidden="true">${bulbs(14)}</span>
+          <span class="own-bulbs own-bulbs-left" aria-hidden="true">${bulbs(7)}</span>
+          <span class="own-bulbs own-bulbs-right" aria-hidden="true">${bulbs(7)}</span>
+          <div class="own-machine-top" aria-hidden="true">
+            <span class="own-lights">${'<i></i>'.repeat(5)}</span>
+            <span class="own-machine-title">FRUTAS <em>3×3</em></span>
+            <span class="own-lights">${'<i></i>'.repeat(5)}</span>
+          </div>
+          <div class="own-window">
+            <div class="own-reels" id="reels" aria-live="polite">${reelHtml}</div>
+            <div class="own-payline" id="own-payline" aria-hidden="true"><i class="own-pl-arrow own-pl-arrow-l"></i><i class="own-pl-arrow own-pl-arrow-r"></i></div>
+            <div class="own-glass" aria-hidden="true"></div>
+            <div class="own-win-burst" id="own-win-burst" aria-hidden="true"></div>
+          </div>
+          <div class="own-machine-base" aria-hidden="true">
+            <span class="own-vent"></span>
+            <span class="own-machine-brand"><em>LÍNEA DE PAGO</em> · ${escapeHtml(BRAND.short)} ${escapeHtml(BRAND.short2)}</span>
+            <span class="own-vent"></span>
+          </div>
         </div>
       </div>
 
@@ -1301,24 +1446,37 @@ function pageOwnGame(user) {
   var SYMBOL_IDS = Object.keys(SYMBOLS);
   var MIN_BET = ${OWN_GAME_MIN_BET};
   var MAX_BET = ${OWN_GAME_MAX_BET};
-  var SPIN_MS = 900;
+  var LOOP = 12;            /* celdas por vuelta de la tira (se repite 2 veces) */
+  var MAX_BLUR = 4.2;       /* px de desenfoque de movimiento a velocidad crucero */
+  var STOP_TOTAL = 1.04;    /* s desde que empieza a frenar hasta quedar quieto (frenado + rebote) */
+  var reduceMotion = false;
+  try { reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
 
   var reelsEl = document.getElementById('reels');
   var reelEls = Array.prototype.slice.call(reelsEl.querySelectorAll('.own-reel'));
+  var machineEl = document.getElementById('own-machine');
+  var stageEl = document.getElementById('own-stage');
+  var paylineEl = document.getElementById('own-payline');
+  var burstEl = document.getElementById('own-win-burst');
   var form = document.getElementById('spin-form');
   var input = document.getElementById('bet-input');
   var btn = document.getElementById('spin-btn');
   var errorEl = document.getElementById('spin-error');
   var resultEl = document.getElementById('result');
+  var resultWrapEl = resultEl.closest ? resultEl.closest('.own-result-wrap') : null;
   var historyEl = document.getElementById('history');
   var historyCount = document.getElementById('history-count');
   var balanceEls = [
     document.getElementById('game-balance'),
     document.querySelector('.topbar .balance-pill strong')
-  ].filter(Boolean);
+  ].concat(Array.prototype.slice.call(document.querySelectorAll('.own-balance'))).filter(Boolean);
   var quickBtns = Array.prototype.slice.call(document.querySelectorAll('.quick-bet'));
+  var soundBtns = Array.prototype.slice.call(document.querySelectorAll('.own-sound-btn'));
+  var fsBtns = Array.prototype.slice.call(document.querySelectorAll('.own-fs-btn'));
+  var fsExitBtn = document.getElementById('own-fs-exit');
   var spinning = false;
   var history = [];
+  var celebrateTimer = null;
 
   var moneyFmt = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'USD', minimumFractionDigits: 2 });
   function money(cents) { return moneyFmt.format(cents / 100); }
@@ -1358,52 +1516,978 @@ function pageOwnGame(user) {
     errorEl.hidden = false;
   }
 
-  function setReelSym(reel, id) {
-    var sym = SYMBOLS[id] || SYMBOLS[SYMBOL_IDS[0]];
-    var span = reel.querySelector('.own-reel-sym');
-    var img = span.querySelector('img');
-    if (!img) {
-      img = document.createElement('img');
-      img.alt = '';
-      img.width = 112;
-      img.height = 112;
-      img.draggable = false;
-      span.appendChild(img);
+  /* ==================================================================
+     SONIDO: WebAudio 100% sintetizado (sin archivos). Master gain 0 al
+     silenciar. Si WebAudio falla, todo sigue funcionando en silencio.
+     ================================================================== */
+  var Sound = (function () {
+    var KEY = 'fapex.frutas3x3.sound';
+    var on = true;
+    try { if (window.localStorage && localStorage.getItem(KEY) === 'off') on = false; } catch (e) {}
+    var ctx = null, master = null, noiseBuf = null, unlocked = false;
+
+    function supported() { return !!(window.AudioContext || window.webkitAudioContext); }
+
+    function ensure() {
+      if (!supported()) return null;
+      if (ctx) {
+        if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+        return ctx;
+      }
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        master = ctx.createGain();
+        master.gain.value = on ? 1 : 0;
+        master.connect(ctx.destination);
+        var len = Math.floor(ctx.sampleRate * 0.4);
+        noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+        var data = noiseBuf.getChannelData(0);
+        for (var i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+      } catch (e) { ctx = null; master = null; noiseBuf = null; }
+      return ctx;
     }
-    if (img.getAttribute('src') !== sym.icon) img.setAttribute('src', sym.icon);
-    span.setAttribute('aria-label', sym.name);
-    reel.setAttribute('data-symbol', id);
+
+    function unlock() {
+      if (unlocked && ctx) {
+        if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+        return;
+      }
+      unlocked = true;
+      ensure();
+    }
+
+    function tone(type, f0, f1, t0, dur, peak, opts) {
+      if (!ctx) return;
+      opts = opts || {};
+      var o = ctx.createOscillator();
+      var g = ctx.createGain();
+      var node = g;
+      o.type = type;
+      o.frequency.setValueAtTime(Math.max(1, f0), t0);
+      if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t0 + dur);
+      var a = opts.attack == null ? 0.005 : opts.attack;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t0 + a);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g);
+      if (opts.lp) {
+        var f = ctx.createBiquadFilter();
+        f.type = 'lowpass';
+        f.frequency.setValueAtTime(opts.lp, t0);
+        g.connect(f);
+        node = f;
+      }
+      node.connect(master);
+      o.start(t0);
+      o.stop(t0 + dur + 0.04);
+    }
+
+    function noise(t0, dur, peak, type, freq, q) {
+      if (!ctx || !noiseBuf) return;
+      try {
+        var src = ctx.createBufferSource();
+        src.buffer = noiseBuf;
+        var f = ctx.createBiquadFilter();
+        f.type = type || 'bandpass';
+        f.frequency.setValueAtTime(freq || 1500, t0);
+        if (q) f.Q.setValueAtTime(q, t0);
+        var g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t0 + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        src.connect(f); f.connect(g); g.connect(master);
+        src.start(t0);
+        src.stop(t0 + dur + 0.03);
+      } catch (e) {}
+    }
+
+    function click() {
+      if (!on) return; var c = ensure(); if (!c) return;
+      var t = c.currentTime;
+      tone('triangle', 760, 520, t, 0.06, 0.13, { attack: 0.003 });
+      noise(t, 0.025, 0.07, 'highpass', 2400, 0.7);
+    }
+
+    function spinStart() {
+      if (!on) return; var c = ensure(); if (!c) return;
+      var t = c.currentTime;
+      tone('sawtooth', 90, 250, t, 0.3, 0.055, { attack: 0.06, lp: 700 });
+      noise(t, 0.16, 0.06, 'bandpass', 900, 0.9);
+      tone('triangle', 520, 880, t, 0.09, 0.11, { attack: 0.004 });
+    }
+
+    function tick(i) {
+      if (!on || !ctx) return;
+      var t = ctx.currentTime;
+      var p = 1350 + ((i % 3) * 110) + Math.random() * 220;
+      noise(t, 0.022, 0.055, 'bandpass', p, 2.2);
+      tone('triangle', 190 + (i % 2) * 28, 120, t, 0.026, 0.035, { attack: 0.002 });
+    }
+
+    function clac() {
+      if (!on) return; var c = ensure(); if (!c) return;
+      var t = c.currentTime;
+      noise(t, 0.06, 0.24, 'lowpass', 1400, 0.8);
+      noise(t, 0.02, 0.11, 'bandpass', 2600, 2.5);
+      tone('sine', 170, 62, t, 0.13, 0.3, { attack: 0.003 });
+      tone('triangle', 320, 140, t, 0.05, 0.09, { attack: 0.002 });
+    }
+
+    function note(freq, t, dur, peak, type) {
+      tone(type || 'triangle', freq, freq, t, dur, peak, { attack: 0.008 });
+      tone('sine', freq * 2, freq * 2, t, dur * 0.7, peak * 0.28, { attack: 0.006 });
+    }
+
+    /* Campana FM con parciales inarmónicos: sonido propio de la campana x20. */
+    function bell(t, freq, dur, peak) {
+      if (!ctx) return;
+      try {
+        var car = ctx.createOscillator(), mod = ctx.createOscillator(), mg = ctx.createGain(), cg = ctx.createGain();
+        car.type = 'sine'; mod.type = 'sine';
+        car.frequency.setValueAtTime(freq, t);
+        mod.frequency.setValueAtTime(freq * 3.5, t);
+        mg.gain.setValueAtTime(freq * 2.2, t);
+        mg.gain.exponentialRampToValueAtTime(Math.max(10, freq * 0.05), t + Math.min(dur * 0.6, 0.9));
+        mod.connect(mg); mg.connect(car.frequency);
+        cg.gain.setValueAtTime(0.0001, t);
+        cg.gain.exponentialRampToValueAtTime(peak, t + 0.006);
+        cg.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        car.connect(cg); cg.connect(master);
+        var c2 = ctx.createOscillator(), g2 = ctx.createGain();
+        c2.type = 'sine'; c2.frequency.setValueAtTime(freq * 2.0, t);
+        g2.gain.setValueAtTime(0.0001, t);
+        g2.gain.exponentialRampToValueAtTime(peak * 0.3, t + 0.006);
+        g2.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.7);
+        c2.connect(g2); g2.connect(master);
+        car.start(t); mod.start(t); c2.start(t);
+        car.stop(t + dur + 0.05); mod.stop(t + dur + 0.05); c2.stop(t + dur + 0.05);
+      } catch (e) {}
+    }
+
+    var SCALE = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51, 1567.98, 1760, 2093, 2349.32, 2637.02, 3135.96];
+
+    function win(kind, mult) {
+      if (!on) return; var c = ensure(); if (!c) return;
+      var t = c.currentTime + 0.03;
+      if (kind === 'jackpot') {
+        bell(t, 659.25, 1.4, 0.2);
+        bell(t + 0.32, 830.61, 1.4, 0.18);
+        tone('sawtooth', 82.4, 82.4, t, 2.2, 0.08, { attack: 0.25, lp: 420 });
+        tone('sawtooth', 164.8, 164.8, t, 2.0, 0.045, { attack: 0.3, lp: 600 });
+        var seq = [1046.5, 1318.51, 1567.98, 2093, 2637.02];
+        for (var i = 0; i < seq.length; i++) note(seq[i], t + 0.55 + i * 0.1, 0.34, 0.14, 'triangle');
+        bell(t + 1.08, 2093, 1.6, 0.14);
+        bell(t + 1.36, 2637.02, 1.8, 0.12);
+        for (var j = 0; j < 8; j++) tone('sine', 3136 + j * 210, 3136 + j * 210, t + 0.6 + j * 0.12, 0.3, 0.03, { attack: 0.02 });
+        return;
+      }
+      if (kind === 'three') {
+        var count = Math.max(4, Math.min(SCALE.length, 3 + Math.round(mult)));
+        var peak = Math.min(0.19, 0.1 + mult * 0.008);
+        for (var k = 0; k < count; k++) note(SCALE[k], t + k * 0.085, 0.3, peak, k > 4 ? 'sine' : 'triangle');
+        var last = SCALE[count - 1] || 1046.5;
+        note(last * 1.5, t + count * 0.085, 0.55, peak * 0.75, 'triangle');
+        tone('sine', 130.81, 130.81, t, 0.5, 0.11, { attack: 0.02 });
+        if (mult >= 5) {
+          for (var s = 0; s < 5; s++) tone('sine', 2093 + s * 240, 2093 + s * 240, t + 0.25 + s * 0.07, 0.25, 0.035, { attack: 0.01 });
+        }
+        return;
+      }
+      note(783.99, t, 0.22, 0.13, 'triangle');
+      note(1046.5, t + 0.11, 0.34, 0.14, 'triangle');
+      noise(t + 0.11, 0.12, 0.045, 'highpass', 3200, 0.7);
+    }
+
+    function setOn(v) {
+      on = !!v;
+      try { if (window.localStorage) localStorage.setItem(KEY, on ? 'on' : 'off'); } catch (e) {}
+      if (master && ctx) {
+        try {
+          var t = ctx.currentTime;
+          master.gain.cancelScheduledValues(t);
+          master.gain.setValueAtTime(master.gain.value, t);
+          master.gain.linearRampToValueAtTime(on ? 1 : 0, t + 0.03);
+        } catch (e) { try { master.gain.value = on ? 1 : 0; } catch (e2) {} }
+      }
+      if (on) ensure();
+      return on;
+    }
+    function toggle() { setOn(!on); if (on) click(); return on; }
+    function isOn() { return on; }
+
+    return {
+      unlock: unlock, ensure: ensure, click: click, spinStart: spinStart, tick: tick, clac: clac,
+      win: win, toggle: toggle, isOn: isOn, setOn: setOn
+    };
+  })();
+
+  var unlockEvents = ['pointerdown', 'touchstart', 'keydown', 'mousedown'];
+  for (var ue = 0; ue < unlockEvents.length; ue++) {
+    try { window.addEventListener(unlockEvents[ue], function () { Sound.unlock(); }, { capture: true, passive: true }); } catch (e) {}
+  }
+
+  function syncSoundUi() {
+    var on = Sound.isOn();
+    for (var i = 0; i < soundBtns.length; i++) {
+      var b = soundBtns[i];
+      b.classList.toggle('is-muted', !on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.setAttribute('aria-label', on ? 'Silenciar sonidos' : 'Activar sonidos');
+      b.title = on ? 'Sonido activado · clic para silenciar' : 'Sonido silenciado · clic para activar';
+    }
+  }
+  for (var sb = 0; sb < soundBtns.length; sb++) {
+    soundBtns[sb].addEventListener('click', function () {
+      Sound.unlock();
+      Sound.toggle();
+      syncSoundUi();
+    });
+  }
+  syncSoundUi();
+
+  /* ==================================================================
+     RODILLOS: tiras continuas (2 vueltas de LOOP celdas), desenfoque de
+     movimiento, arranque suave, frenado escalonado izq→medio→der con
+     rebote. El resultado final es siempre el que devuelve el servidor.
+     ================================================================== */
+  var reels = [];
+  var rafId = null;
+  var lastNow = 0;
+
+  function randId() { return SYMBOL_IDS[Math.floor(Math.random() * SYMBOL_IDS.length)]; }
+
+  function makeCell(id) {
+    var sym = SYMBOLS[id] || SYMBOLS[SYMBOL_IDS[0]];
+    var cell = document.createElement('div');
+    cell.className = 'own-reel-cell';
+    cell.setAttribute('data-id', id);
+    var img = document.createElement('img');
+    img.src = sym.icon;
+    img.alt = '';
+    img.draggable = false;
+    img.width = 112;
+    img.height = 112;
+    cell.appendChild(img);
+    return cell;
+  }
+
+  function setCell(cell, id) {
+    var sym = SYMBOLS[id] || SYMBOLS[SYMBOL_IDS[0]];
+    if (cell.getAttribute('data-id') !== id) {
+      cell.setAttribute('data-id', id);
+      var img = cell.querySelector('img');
+      if (img) {
+        if (img.getAttribute('src') !== sym.icon) img.setAttribute('src', sym.icon);
+      }
+    }
+  }
+
+  function setStripCell(r, idx, id) {
+    idx = ((idx % LOOP) + LOOP) % LOOP;
+    setCell(r.cells[idx], id);
+    setCell(r.cells[idx + LOOP], id);
+  }
+
+  function buildReel(el, i) {
+    var startId = el.getAttribute('data-symbol');
+    if (!SYMBOLS[startId]) startId = SYMBOL_IDS[0];
+    var strip = document.createElement('div');
+    strip.className = 'own-reel-strip';
+    strip.setAttribute('aria-hidden', 'true');
+    for (var k = 0; k < LOOP * 2; k++) {
+      strip.appendChild(makeCell(k === 0 ? startId : randId()));
+    }
+    el.innerHTML = '';
+    el.appendChild(strip);
+    var r = {
+      el: el, strip: strip, cells: Array.prototype.slice.call(strip.children), i: i,
+      state: 'idle', pos: 0, restIndex: 0, cellH: 0, speed: 0,
+      vCruise: 12.6 + i * 1.15, accT: 0.16,
+      phaseStart: 0, from: 0, to: 0, v0: 0, decelDur: 0, stopDur: 0,
+      stopAt: 0, target: null, onSettle: null,
+      bounceStart: 0, bounceDur: 0.15, bounceA: 0.1
+    };
+    el.setAttribute('role', 'img');
+    el.setAttribute('aria-label', SYMBOLS[startId].name);
+    reels.push(r);
+    return r;
+  }
+
+  function applyReel(r, speed) {
+    var h = r.cellH || r.el.clientHeight || 0;
+    var p = r.pos % LOOP;
+    if (p < 0) p += LOOP;
+    r.strip.style.transform = 'translate3d(0,' + (-p * h).toFixed(2) + 'px,0)';
+    var blur = 0;
+    if (!reduceMotion && speed > 0.4 && h > 0) blur = Math.min(MAX_BLUR, speed * h * 0.0024);
+    r.strip.style.filter = blur > 0.3 ? 'blur(' + blur.toFixed(2) + 'px)' : 'none';
+  }
+
+  function measureReels() {
+    for (var i = 0; i < reels.length; i++) {
+      var r = reels[i];
+      var h = r.el.clientHeight;
+      if (!h) continue;
+      if (Math.abs(h - r.cellH) > 0.5) {
+        r.cellH = h;
+        for (var k = 0; k < r.cells.length; k++) r.cells[k].style.height = h + 'px';
+      }
+      if (r.state === 'idle') {
+        r.pos = r.restIndex;
+        applyReel(r, 0);
+      }
+    }
+  }
+
+  function markWinCell(r, on) {
+    var idx = ((r.restIndex % LOOP) + LOOP) % LOOP;
+    for (var k = 0; k < r.cells.length; k++) r.cells[k].classList.remove('is-win-sym');
+    if (on) r.cells[idx].classList.add('is-win-sym');
+  }
+
+  for (var ri = 0; ri < reelEls.length; ri++) buildReel(reelEls[ri], ri);
+  measureReels();
+
+  function startLoop() {
+    if (rafId != null) return;
+    lastNow = performance.now();
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    rafId = null;
+    var active = false;
+    for (var i = 0; i < reels.length; i++) {
+      var r = reels[i];
+      if (r.state === 'idle') continue;
+      active = true;
+      stepReel(r, now);
+    }
+    if (active) rafId = requestAnimationFrame(tick);
+  }
+
+  function stepReel(r, now) {
+    if (r.state === 'bounce') {
+      var bs = (now - r.bounceStart) / 1000;
+      var bd = r.bounceDur;
+      if (bs >= bd) {
+        r.pos = r.to;
+        r.restIndex = ((r.to % LOOP) + LOOP) % LOOP;
+        r.state = 'idle';
+        r.speed = 0;
+        applyReel(r, 0);
+        settleReel(r);
+        return;
+      }
+      var v = bs / bd;
+      r.pos = r.to + r.bounceA * Math.sin(Math.PI * v) * (1 - 0.3 * v);
+      var bspeed = (r.bounceA * Math.PI / bd) * Math.abs(Math.cos(Math.PI * v));
+      applyReel(r, bspeed * 1.1);
+      return;
+    }
+
+    if (r.state === 'cruise') {
+      if (r.stopAt && now >= r.stopAt) {
+        r.from = r.pos;
+        r.v0 = r.vCruise;
+        /* Desaceleración deseada ~0.80 s; el redondeo a celda entera la
+           estira hasta ~0.14 s y el rebote absorbe la diferencia para que
+           el tiempo total hasta quedar quieto sea siempre STOP_TOTAL. */
+        var pEnd = Math.ceil(r.from + (2 / 3) * r.v0 * (STOP_TOTAL - 0.24) + 0.15);
+        while (pEnd - r.from > LOOP - 2) pEnd -= 1;
+        if (pEnd <= r.from + 0.5) pEnd = r.from + 1.5;
+        r.to = pEnd;
+        var dd = r.to - r.from;
+        r.decelDur = dd / (r.v0 * (2 / 3));
+        r.phaseStart = r.stopAt;
+        setStripCell(r, r.to, r.target || randId());
+        r.state = 'decel';
+      } else {
+        var t = (now - r.phaseStart) / 1000;
+        if (t < r.accT) {
+          r.speed = r.vCruise * (t / r.accT);
+          r.pos = 0.5 * r.vCruise * t * t / r.accT;
+        } else {
+          r.speed = r.vCruise;
+          r.pos = 0.5 * r.vCruise * r.accT + r.vCruise * (t - r.accT);
+        }
+        applyReel(r, r.speed);
+        return;
+      }
+    }
+
+    if (r.state === 'decel') {
+      var s = (now - r.phaseStart) / 1000 / r.decelDur;
+      if (s >= 1) {
+        r.pos = r.to;
+        r.state = 'bounce';
+        r.bounceStart = now;
+        r.bounceDur = Math.max(0.09, STOP_TOTAL - r.decelDur);
+        r.bounceA = 0.085 + r.i * 0.015;
+        applyReel(r, 0);
+        return;
+      }
+      if (s < 0) s = 0;
+      var D = r.to - r.from;
+      r.pos = r.from + D * (s - (s * s * s) / 3) / (2 / 3);
+      r.speed = r.v0 * (1 - s * s);
+      applyReel(r, r.speed);
+    }
+  }
+
+  function settleReel(r) {
+    var id = r.target;
+    if (!SYMBOLS[id]) id = r.cells[r.restIndex].getAttribute('data-id') || SYMBOL_IDS[0];
+    setStripCell(r, r.restIndex, id);
+    r.target = id;
+    r.el.setAttribute('data-symbol', id);
+    r.el.setAttribute('aria-label', SYMBOLS[id].name);
+    r.el.classList.remove('is-spinning');
+    r.el.classList.add('is-settled');
+    if (!reduceMotion) Sound.clac();
+    var cb = r.onSettle;
+    r.onSettle = null;
+    if (cb) cb(r);
+  }
+
+  function beginCruise(r, now) {
+    r.state = 'cruise';
+    r.phaseStart = now;
+    r.pos = 0;
+    r.restIndex = 0;
+    r.speed = 0;
+    r.stopAt = 0;
+    r.target = null;
+    r.onSettle = null;
+  }
+
+  function startReels() {
+    var now = performance.now();
+    for (var i = 0; i < reels.length; i++) {
+      var r = reels[i];
+      r.el.classList.remove('is-win', 'is-dim', 'is-win-strong', 'is-settled');
+      r.el.classList.add('is-spinning');
+      markWinCell(r, false);
+      if (!reduceMotion) beginCruise(r, now);
+      applyReel(r, 0);
+    }
+    if (!reduceMotion) startLoop();
+  }
+
+  function stopReelsAt(targets) {
+    if (reduceMotion) {
+      for (var k = 0; k < reels.length; k++) {
+        var rr = reels[k];
+        var id0 = SYMBOLS[targets[k]] ? targets[k] : SYMBOL_IDS[0];
+        var idx0 = ((rr.restIndex % LOOP) + LOOP) % LOOP;
+        rr.target = id0;
+        setStripCell(rr, idx0, id0);
+        rr.el.setAttribute('data-symbol', id0);
+        rr.el.setAttribute('aria-label', SYMBOLS[id0].name);
+        rr.el.classList.remove('is-spinning');
+        applyReel(rr, 0);
+      }
+      return Promise.resolve(targets.slice());
+    }
+    var now = performance.now();
+    var gap = 290 + Math.round(Math.random() * 40); /* 290-330 ms entre frenadas */
+    return new Promise(function (resolve) {
+      var remaining = reels.length;
+      var settled = [];
+      for (var i = 0; i < reels.length; i++) {
+        (function (r, idx) {
+          r.onSettle = function () {
+            settled[idx] = r.target;
+            remaining--;
+            if (remaining === 0) resolve(settled);
+          };
+          r.target = SYMBOLS[targets[idx]] ? targets[idx] : SYMBOL_IDS[0];
+          r.stopAt = now + idx * gap; /* cada carrete arranca a frenar con gap de diferencia */
+        })(reels[i], i);
+      }
+    });
   }
 
   function paintReels(ids) {
-    for (var i = 0; i < reelEls.length; i++) setReelSym(reelEls[i], ids[i]);
+    for (var i = 0; i < reels.length; i++) {
+      var r = reels[i];
+      var id = ids[i];
+      if (!SYMBOLS[id]) id = SYMBOL_IDS[0];
+      r.target = id;
+      setStripCell(r, r.restIndex, id);
+      r.el.setAttribute('data-symbol', id);
+      r.el.setAttribute('aria-label', SYMBOLS[id].name);
+      r.el.classList.remove('is-spinning');
+      r.pos = r.restIndex;
+      applyReel(r, 0);
+    }
   }
 
-  function setHighlight(win) {
-    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.toggle('is-win', !!win);
+  var rattleTimer = null, rattleN = 0;
+  function startRattle() {
+    stopRattle();
+    if (reduceMotion) return;
+    rattleN = 0;
+    rattleTimer = setInterval(function () {
+      var any = false;
+      for (var i = 0; i < reels.length; i++) if (reels[i].state !== 'idle') { any = true; break; }
+      if (!any) { stopRattle(); return; }
+      Sound.tick(rattleN++);
+    }, 62);
+  }
+  function stopRattle() {
+    if (rattleTimer) clearInterval(rattleTimer);
+    rattleTimer = null;
   }
 
-  var shuffleTimer = null;
-  function startShuffle() {
-    reelsEl.classList.add('is-spinning');
-    setHighlight(false);
-    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.add('is-spinning');
-    // Animación puramente visual: el resultado final lo decide el server.
-    shuffleTimer = setInterval(function () {
-      for (var j = 0; j < reelEls.length; j++) {
-        var id = SYMBOL_IDS[Math.floor(Math.random() * SYMBOL_IDS.length)];
-        setReelSym(reelEls[j], id);
+  var ro = null;
+  if (window.ResizeObserver) {
+    try {
+      ro = new ResizeObserver(function () { measureReels(); });
+      ro.observe(reelsEl);
+    } catch (e) { ro = null; }
+  }
+  window.addEventListener('resize', measureReels);
+  window.addEventListener('orientationchange', function () {
+    measureReels();
+    setTimeout(measureReels, 120);
+    setTimeout(measureReels, 350);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () { setTimeout(measureReels, 40); });
+  }
+  if (document.fonts && document.fonts.ready) { try { document.fonts.ready.then(measureReels); } catch (e) {} }
+  requestAnimationFrame(measureReels);
+
+  /* ==================================================================
+     GANANCIAS: línea iluminada, frutas animadas, premio grande y
+     lluvia de monedas proporcional (par < tres < campana x20).
+     ================================================================== */
+  function winInfo(payload) {
+    var r = payload.reels || [];
+    var win = payload.winCents > 0;
+    var kind = 'none';
+    if (win) {
+      if (r[0] === r[1] && r[1] === r[2]) kind = r[0] === 'campana' ? 'jackpot' : 'three';
+      else kind = 'pair';
+    }
+    var indices = [];
+    if (kind === 'three' || kind === 'jackpot') indices = [0, 1, 2];
+    else if (kind === 'pair') {
+      for (var i = 0; i < 3 && !indices.length; i++) {
+        for (var j = i + 1; j < 3; j++) if (r[i] === r[j]) { indices = [i, j]; break; }
       }
-    }, 70);
+    }
+    var mult = payload.betCents > 0 ? Math.round(payload.winCents / payload.betCents) : 0;
+    return { win: win, kind: kind, indices: indices, mult: mult };
   }
 
-  function stopShuffle() {
-    if (shuffleTimer) clearInterval(shuffleTimer);
-    shuffleTimer = null;
-    reelsEl.classList.remove('is-spinning');
-    for (var i = 0; i < reelEls.length; i++) reelEls[i].classList.remove('is-spinning');
+  function clearWinVisuals() {
+    if (celebrateTimer) { clearTimeout(celebrateTimer); celebrateTimer = null; }
+    for (var i = 0; i < reels.length; i++) {
+      reels[i].el.classList.remove('is-win', 'is-dim', 'is-win-strong');
+      markWinCell(reels[i], false);
+    }
+    reelsEl.classList.remove('is-win');
+    paylineEl.classList.remove('is-win', 'is-pair', 'is-three', 'is-jackpot');
+    machineEl.classList.remove('is-celebrating', 'is-jackpot-win', 'is-pair-win', 'is-three-win');
+    stageEl.classList.remove('is-celebrating', 'is-jackpot-win');
+    if (resultWrapEl) resultWrapEl.classList.remove('is-win', 'is-jackpot');
+    resultEl.classList.remove('is-win', 'is-pair', 'is-three', 'is-jackpot');
+    burstEl.classList.remove('is-show', 'is-pair', 'is-three', 'is-jackpot');
+    burstEl.innerHTML = '';
   }
 
+  function showWinVisuals(info, payload) {
+    clearWinVisuals();
+    if (!info.win) return;
+    var cls = info.kind === 'jackpot' ? 'is-jackpot' : (info.kind === 'three' ? 'is-three' : 'is-pair');
+    for (var i = 0; i < reels.length; i++) {
+      if (info.indices.indexOf(i) !== -1) {
+        reels[i].el.classList.add('is-win');
+        if (info.kind !== 'pair') reels[i].el.classList.add('is-win-strong');
+        markWinCell(reels[i], true);
+      } else if (info.kind === 'pair') {
+        reels[i].el.classList.add('is-dim');
+      }
+    }
+    reelsEl.classList.add('is-win');
+    paylineEl.classList.add('is-win', cls);
+    machineEl.classList.add('is-celebrating', info.kind === 'pair' ? 'is-pair-win' : (info.kind === 'three' ? 'is-three-win' : 'is-jackpot-win'));
+    stageEl.classList.add('is-celebrating');
+    if (info.kind === 'jackpot') stageEl.classList.add('is-jackpot-win');
+    if (resultWrapEl) {
+      resultWrapEl.classList.add('is-win');
+      if (info.kind === 'jackpot') resultWrapEl.classList.add('is-jackpot');
+    }
+
+    burstEl.innerHTML = '';
+    var amt = document.createElement('strong');
+    amt.className = 'own-burst-amount';
+    amt.textContent = (info.kind === 'jackpot' ? '¡CAMPANA ×' + info.mult + '!  ' : '') + '+' + money(payload.winCents);
+    var tag = document.createElement('span');
+    tag.className = 'own-burst-mult';
+    tag.textContent = info.kind === 'pair' ? 'Dos iguales · ×' + info.mult : (info.kind === 'jackpot' ? '¡Gran premio!' : 'Tres iguales · ×' + info.mult);
+    burstEl.appendChild(amt);
+    burstEl.appendChild(tag);
+    burstEl.classList.add('is-show', cls);
+
+    resultEl.innerHTML = '';
+    var main = document.createElement('strong');
+    main.className = 'own-result-main';
+    var sub = document.createElement('span');
+    sub.className = 'own-result-sub';
+    if (info.kind === 'jackpot') {
+      main.textContent = '¡Campana ×' + info.mult + '!';
+      sub.textContent = '¡Ganaste ' + money(payload.winCents) + '!';
+    } else {
+      main.textContent = '¡Ganaste ' + money(payload.winCents) + '!';
+      sub.textContent = (info.kind === 'pair' ? 'Dos iguales' : 'Tres iguales') + ' · ×' + info.mult + ' sobre ' + money(payload.betCents);
+    }
+    resultEl.appendChild(main);
+    resultEl.appendChild(sub);
+    resultEl.classList.add('is-win', cls);
+
+    celebrateTimer = setTimeout(function () {
+      celebrateTimer = null;
+      machineEl.classList.remove('is-celebrating', 'is-jackpot-win', 'is-pair-win', 'is-three-win');
+      stageEl.classList.remove('is-celebrating', 'is-jackpot-win');
+      for (var k = 0; k < reels.length; k++) markWinCell(reels[k], false);
+      burstEl.classList.remove('is-show');
+    }, info.kind === 'jackpot' ? 4300 : 3100);
+  }
+
+  /* ---------- Lluvia de monedas en canvas (proporcional al premio) ---------- */
+  var coinCanvas = null, coinCtx = null, coinRaf = null, coinLast = 0, coinDpr = 1;
+  var coins = [];
+
+  function ensureCoinCanvas() {
+    var host = document.fullscreenElement || document.body;
+    if (!coinCanvas) {
+      coinCanvas = document.createElement('canvas');
+      coinCanvas.className = 'own-coins';
+      coinCanvas.setAttribute('aria-hidden', 'true');
+      coinCtx = coinCanvas.getContext ? coinCanvas.getContext('2d') : null;
+    }
+    if (coinCanvas.parentNode !== host) host.appendChild(coinCanvas);
+  }
+
+  function sizeCoinCanvas() {
+    if (!coinCanvas) return;
+    coinDpr = Math.min(2, window.devicePixelRatio || 1);
+    var w = window.innerWidth, h = window.innerHeight;
+    coinCanvas.width = Math.max(1, Math.round(w * coinDpr));
+    coinCanvas.height = Math.max(1, Math.round(h * coinDpr));
+    coinCanvas.style.width = w + 'px';
+    coinCanvas.style.height = h + 'px';
+  }
+
+  function spawnCoins(kind, mult) {
+    if (reduceMotion) return;
+    ensureCoinCanvas();
+    if (!coinCtx) return;
+    sizeCoinCanvas();
+    var w = window.innerWidth, h = window.innerHeight;
+    var count, spawnMs, big, confetti, sideEach, sparksEach;
+    if (kind === 'jackpot') { count = 120; spawnMs = 950; big = 0.36; confetti = true; sideEach = 34; sparksEach = 46; }
+    else if (kind === 'three') {
+      count = 16 + Math.min(48, mult * 5);
+      spawnMs = 560; big = mult >= 5 ? 0.22 : 0.06; confetti = mult >= 5;
+      sideEach = 12 + Math.min(22, mult * 3); sparksEach = 16 + Math.min(26, mult * 4);
+    } else { count = 12; spawnMs = 420; big = 0; confetti = false; sideEach = 6; sparksEach = 10; }
+    var coinColors = ['#ffdd86', '#ffd166', '#f5c451', '#ffb638', '#ffe9a8'];
+    var sparkColors = ['#fff6d6', '#ffd76b', '#ffb638', '#9fe8ff', '#ffe9a8'];
+    for (var i = 0; i < count; i++) {
+      var isConf = confetti && Math.random() < 0.26;
+      var isBig = !isConf && Math.random() < big;
+      var r = isConf ? 5 + Math.random() * 4 : (isBig ? 16 + Math.random() * 9 : 8 + Math.random() * 6);
+      coins.push({
+        mode: 'rain',
+        x: Math.random() * w,
+        y: -24 - Math.random() * h * 0.4,
+        vx: (Math.random() - 0.5) * w * 0.14,
+        vy: (isConf ? 0.12 + Math.random() * 0.22 : 0.34 + Math.random() * 0.55) * h,
+        g: (isConf ? 0.42 + Math.random() * 0.3 : 1.05 + Math.random() * 0.65) * h,
+        r: r,
+        angle: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 9,
+        delay: Math.random() * spawnMs,
+        life: 0,
+        kind: isConf ? 'confetti' : (Math.random() < 0.16 ? 'star' : 'coin'),
+        hue: 0,
+        color: coinColors[Math.floor(Math.random() * coinColors.length)]
+      });
+    }
+    /* Fuentes laterales: monedas y chispas saliendo de los costados de la máquina (como la portada) */
+    var mr = null;
+    try { mr = machineEl.getBoundingClientRect(); } catch (e) { mr = null; }
+    if (mr && mr.width > 0) {
+      for (var dir = -1; dir <= 1; dir += 2) {
+        var originX = dir < 0 ? mr.left + mr.width * 0.05 : mr.right - mr.width * 0.05;
+        var originY = mr.top + mr.height * 0.6;
+        for (var s = 0; s < sideEach; s++) {
+          var isStar = Math.random() < 0.18;
+          var sideBig = Math.random() < big;
+          coins.push({
+            mode: 'side', dir: dir,
+            x: originX + (Math.random() - 0.5) * 14,
+            y: originY + (Math.random() - 0.5) * mr.height * 0.3,
+            vx: dir * (0.1 + Math.random() * 0.4) * w,
+            vy: -(0.16 + Math.random() * 0.62) * h,
+            g: (1.2 + Math.random() * 0.6) * h,
+            r: sideBig ? 15 + Math.random() * 8 : 7 + Math.random() * 6,
+            angle: Math.random() * Math.PI * 2,
+            spin: (Math.random() - 0.5) * 11,
+            delay: Math.random() * 280,
+            life: 0,
+            kind: isStar ? 'star' : 'coin',
+            hue: 0,
+            color: coinColors[Math.floor(Math.random() * coinColors.length)]
+          });
+        }
+        for (var p = 0; p < sparksEach; p++) {
+          var ang = (dir < 0 ? Math.PI : 0) + (Math.random() - 0.5) * 1.9 - 0.22;
+          var spd = (0.26 + Math.random() * 0.55) * h;
+          coins.push({
+            mode: 'side', dir: dir,
+            x: originX + (Math.random() - 0.5) * 10,
+            y: originY + (Math.random() - 0.5) * mr.height * 0.34,
+            vx: Math.cos(ang) * spd * 1.15,
+            vy: Math.sin(ang) * spd - 0.06 * h,
+            g: (0.5 + Math.random() * 0.45) * h,
+            r: 1.6 + Math.random() * 3.2,
+            angle: 0,
+            spin: 0,
+            delay: Math.random() * 620,
+            life: 0,
+            ttl: 420 + Math.random() * 540,
+            kind: 'spark',
+            hue: 0,
+            alpha: 1,
+            color: sparkColors[Math.floor(Math.random() * sparkColors.length)]
+          });
+        }
+      }
+    }
+    if (coinRaf == null) {
+      coinLast = performance.now();
+      coinRaf = requestAnimationFrame(coinTick);
+    }
+  }
+
+  function drawStar(ctx, cx, cy, outer, inner, points) {
+    ctx.beginPath();
+    for (var i = 0; i < points * 2; i++) {
+      var rad = i % 2 === 0 ? outer : inner;
+      var a = -Math.PI / 2 + i * Math.PI / points;
+      var px = cx + Math.cos(a) * rad;
+      var py = cy + Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawSpark(c) {
+    var ctx = coinCtx;
+    if (!ctx) return;
+    var a = Math.max(0, Math.min(1, c.alpha == null ? 1 : c.alpha));
+    if (a <= 0.01) return;
+    var R = c.r * 3.4;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    var gl = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, R);
+    gl.addColorStop(0, 'rgba(255, 255, 255, ' + (0.95 * a).toFixed(3) + ')');
+    gl.addColorStop(0.3, c.color || '#ffe9a8');
+    gl.addColorStop(1, 'rgba(255, 180, 50, 0)');
+    ctx.globalAlpha = a;
+    ctx.fillStyle = gl;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 250, 232, ' + (0.85 * a).toFixed(3) + ')';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(c.x - c.r * 2.6, c.y); ctx.lineTo(c.x + c.r * 2.6, c.y);
+    ctx.moveTo(c.x, c.y - c.r * 2.6); ctx.lineTo(c.x, c.y + c.r * 2.6);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCoin(c) {
+    var ctx = coinCtx;
+    if (!ctx) return;
+    if (c.kind === 'spark') { drawSpark(c); return; }
+    if (c.kind === 'confetti') {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.angle);
+      ctx.fillStyle = c.color;
+      ctx.globalAlpha = 0.95;
+      ctx.fillRect(-c.r * 1.5, -c.r * 0.55, c.r * 3, c.r * 1.1);
+      ctx.restore();
+      return;
+    }
+    var sx = Math.cos(c.angle);
+    if (Math.abs(sx) < 0.14) sx = sx < 0 ? -0.14 : 0.14;
+    var R = c.r;
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.scale(sx, 1);
+    /* canto de la moneda (profundidad) */
+    ctx.fillStyle = '#8a5208';
+    ctx.beginPath(); ctx.arc(0, 0, R + Math.max(1, R * 0.08), 0, Math.PI * 2); ctx.fill();
+    var grad = ctx.createRadialGradient(-R * 0.35, -R * 0.42, R * 0.1, 0, 0, R);
+    if (c.kind === 'star') {
+      grad.addColorStop(0, '#fffbe8'); grad.addColorStop(0.5, '#ffd76a'); grad.addColorStop(1, '#c98a14');
+    } else {
+      grad.addColorStop(0, '#fffbe2'); grad.addColorStop(0.36, '#ffd75e'); grad.addColorStop(0.74, '#f0a71e'); grad.addColorStop(1, '#a8650c');
+    }
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.fill();
+    /* brillo especular */
+    ctx.strokeStyle = 'rgba(255, 252, 235, 0.85)';
+    ctx.lineWidth = Math.max(1, R * 0.12);
+    ctx.beginPath(); ctx.arc(0, 0, R * 0.8, Math.PI * 1.08, Math.PI * 1.55); ctx.stroke();
+    ctx.lineWidth = Math.max(1.3, R * 0.14);
+    ctx.strokeStyle = 'rgba(255, 238, 170, 0.95)';
+    ctx.beginPath(); ctx.arc(0, 0, R * 0.8, 0, Math.PI * 2); ctx.stroke();
+    if (c.kind === 'star') {
+      drawStar(ctx, 0, 0, R * 0.52, R * 0.22, 5);
+      ctx.fillStyle = 'rgba(120, 72, 6, 0.9)';
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(255, 244, 200, 0.55)';
+      ctx.font = '800 ' + Math.round(R * 1.2) + 'px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('$', 0, R * 0.1);
+      ctx.fillStyle = 'rgba(104, 60, 4, 0.95)';
+      ctx.fillText('$', 0, R * 0.07);
+    }
+    ctx.restore();
+  }
+
+  function coinTick(now) {
+    coinRaf = null;
+    if (!coinCtx) return;
+    var dt = Math.min(0.05, Math.max(0.001, (now - coinLast) / 1000));
+    coinLast = now;
+    var w = window.innerWidth, h = window.innerHeight;
+    coinCtx.setTransform(coinDpr, 0, 0, coinDpr, 0, 0);
+    coinCtx.clearRect(0, 0, w, h);
+    var keep = [];
+    for (var i = 0; i < coins.length; i++) {
+      var c = coins[i];
+      c.life += dt * 1000;
+      if (c.life < c.delay) { keep.push(c); continue; }
+      var age = c.life - c.delay;
+      if (c.kind === 'spark') {
+        if (age > c.ttl) continue;
+        c.alpha = Math.max(0, 1 - age / c.ttl);
+        c.alpha *= 0.72 + 0.28 * Math.sin((age + c.r * 37) * 0.04);
+      }
+      c.vy += c.g * dt;
+      c.vx *= (1 - 0.3 * dt);
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.angle += c.spin * dt;
+      if (c.y > h + 80) continue;
+      if (c.x < -90 || c.x > w + 90) continue;
+      keep.push(c);
+      if (c.kind === 'spark') drawSpark(c); else drawCoin(c);
+    }
+    coins = keep;
+    if (coins.length) coinRaf = requestAnimationFrame(coinTick);
+    else coinCtx.clearRect(0, 0, w, h);
+  }
+
+  function clearCoins() {
+    coins = [];
+    if (coinCtx && coinCanvas) {
+      try { coinCtx.setTransform(1, 0, 0, 1, 0, 0); coinCtx.clearRect(0, 0, coinCanvas.width, coinCanvas.height); } catch (e) {}
+    }
+  }
+
+  /* ==================================================================
+     PANTALLA COMPLETA: API nativa o pseudo-FS (fallback iPhone Safari)
+     ================================================================== */
+  var fsPseudo = false;
+  var fsPrevScroll = 0;
+  function nativeFsAvailable() {
+    return !!(stageEl && document.fullscreenEnabled && typeof stageEl.requestFullscreen === 'function');
+  }
+  function syncFsUi() {
+    var nativeOn = !!document.fullscreenElement;
+    var pseudoOn = fsPseudo && !nativeOn;
+    var active = nativeOn || pseudoOn;
+    document.body.classList.toggle('own-pseudo-fs', pseudoOn);
+    document.body.classList.toggle('own-fs-on', active);
+    for (var i = 0; i < fsBtns.length; i++) {
+      var b = fsBtns[i];
+      b.classList.toggle('is-on', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      b.setAttribute('aria-label', active ? 'Salir de pantalla completa' : 'Pantalla completa');
+      b.title = active ? 'Salir de pantalla completa' : 'Pantalla completa';
+    }
+    if (fsExitBtn) fsExitBtn.hidden = !pseudoOn;
+    setTimeout(measureReels, 60);
+  }
+  function enterPseudoFs() {
+    if (fsPseudo) return;
+    fsPrevScroll = window.scrollY || window.pageYOffset || 0;
+    fsPseudo = true;
+    syncFsUi();
+    try { window.scrollTo(0, 0); } catch (e) {}
+  }
+  function exitPseudoFs() {
+    if (!fsPseudo) return;
+    fsPseudo = false;
+    syncFsUi();
+    try { window.scrollTo(0, fsPrevScroll); } catch (e) {}
+  }
+  function toggleFullscreen() {
+    if (!stageEl) return;
+    if (document.fullscreenElement) {
+      try { if (document.exitFullscreen) document.exitFullscreen(); } catch (e) {}
+      return;
+    }
+    if (fsPseudo) { exitPseudoFs(); return; }
+    if (nativeFsAvailable()) {
+      try {
+        var p = stageEl.requestFullscreen();
+        if (p && typeof p.then === 'function') {
+          p.then(function () { setTimeout(measureReels, 80); }, function () { enterPseudoFs(); });
+        } else {
+          setTimeout(measureReels, 80);
+        }
+        return;
+      } catch (e) { /* cae al pseudo-fullscreen */ }
+    }
+    enterPseudoFs();
+  }
+  for (var fb = 0; fb < fsBtns.length; fb++) {
+    fsBtns[fb].addEventListener('click', function () {
+      Sound.unlock();
+      Sound.click();
+      toggleFullscreen();
+    });
+  }
+  if (fsExitBtn) {
+    fsExitBtn.addEventListener('click', function () {
+      Sound.click();
+      exitPseudoFs();
+    });
+  }
+  document.addEventListener('fullscreenchange', function () {
+    syncFsUi();
+    setTimeout(measureReels, 120);
+  });
+
+  /* ==================================================================
+     GIRO Y UI
+     ================================================================== */
   function delay(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
@@ -1416,9 +2500,11 @@ function pageOwnGame(user) {
     if (busy) {
       btn.setAttribute('aria-busy', 'true');
       btn.textContent = 'GIRANDO…';
+      stageEl.classList.add('is-busy');
     } else {
       btn.removeAttribute('aria-busy');
       btn.textContent = 'GIRAR';
+      stageEl.classList.remove('is-busy');
     }
   }
 
@@ -1464,8 +2550,21 @@ function pageOwnGame(user) {
     renderHistory();
   }
 
+  function bumpBalance() {
+    for (var i = 0; i < balanceEls.length; i++) {
+      (function (el) {
+        el.classList.remove('is-bump');
+        void el.offsetWidth;
+        el.classList.add('is-bump');
+        setTimeout(function () { el.classList.remove('is-bump'); }, 700);
+      })(balanceEls[i]);
+    }
+  }
+
   async function spin() {
     if (spinning) return;
+    Sound.unlock();
+    Sound.click();
     showError('');
     var betCents = parseBetToCents(input.value);
     if (betCents === null || betCents < MIN_BET || betCents > MAX_BET) {
@@ -1475,12 +2574,15 @@ function pageOwnGame(user) {
     }
 
     setBusy(true);
-    resultEl.classList.remove('is-win');
+    clearWinVisuals();
+    clearCoins();
     resultEl.textContent = 'Girando…';
-    startShuffle();
-    var started = Date.now();
-    var httpOk = false;
+    Sound.spinStart();
+    startReels();
+    startRattle();
+
     var payload = null;
+    var httpOk = false;
     try {
       var res = await fetch('/api/own-game/spin', {
         method: 'POST',
@@ -1493,32 +2595,40 @@ function pageOwnGame(user) {
       payload = { error: { code: 'NETWORK', message: 'No se pudo conectar con el servidor. Probá de nuevo.' } };
     }
 
-    var elapsed = Date.now() - started;
-    if (elapsed < SPIN_MS) await delay(SPIN_MS - elapsed);
-    stopShuffle();
-    setBusy(false);
-
     if (!httpOk || !payload || payload.error) {
+      var fallback = [randId(), randId(), randId()];
+      await stopReelsAt(fallback);
+      stopRattle();
+      paintReels(fallback);
+      setBusy(false);
+      if (payload && payload.error && Number.isInteger(payload.balanceCents)) setBalance(payload.balanceCents);
       var err = (payload && payload.error) || { code: 'ERROR', message: 'No se pudo completar el giro.' };
       var msg = err.code === 'INSUFFICIENT_FUNDS'
         ? 'Saldo insuficiente para esta apuesta.'
         : (err.message || 'No se pudo completar el giro.');
       showError(msg);
       resultEl.textContent = 'Sin giro.';
-      if (payload && Number.isInteger(payload.balanceCents)) setBalance(payload.balanceCents);
       return;
     }
 
-    paintReels(payload.reels);
-    setHighlight(payload.winCents > 0);
+    var reelsOut = payload.reels;
+    await stopReelsAt(reelsOut);
+    stopRattle();
+    await delay(90);
+    paintReels(reelsOut);
     setBalance(payload.balanceCents);
-    if (payload.winCents > 0) {
-      resultEl.textContent = '¡Ganaste ' + money(payload.winCents) + '!';
-      resultEl.classList.add('is-win');
+
+    var info = winInfo(payload);
+    if (info.win) {
+      showWinVisuals(info, payload);
+      Sound.win(info.kind, info.mult);
+      spawnCoins(info.kind, info.mult);
+      bumpBalance();
     } else {
-      resultEl.textContent = 'Sin premio esta vez.';
+      resultEl.textContent = 'Sin premio esta vez. Probá de nuevo.';
     }
     addHistory(payload);
+    setBusy(false);
   }
 
   form.addEventListener('submit', function (ev) {
@@ -1528,6 +2638,8 @@ function pageOwnGame(user) {
 
   for (var i = 0; i < quickBtns.length; i++) {
     quickBtns[i].addEventListener('click', function (ev) {
+      Sound.unlock();
+      Sound.click();
       var cents = Number(ev.currentTarget.dataset.cents);
       input.value = (cents / 100).toFixed(2);
       for (var j = 0; j < quickBtns.length; j++) {
@@ -1542,9 +2654,10 @@ function pageOwnGame(user) {
   });
 
   renderHistory();
+  syncFsUi();
 })();
 </script>`;
-  return layout({ title: OWN_GAME_NAME, user, body, active: 'game' });
+  return layout({ title: OWN_GAME_NAME, user, body, active: 'game', bodyClass: 'own-page' });
 }
 
 /* ------------------------------------------------------------------ */
@@ -8973,6 +10086,486 @@ function handleCrashHistory(req, res, user) {
   return json(res, 200, { rounds: crashPersonalHistory(user.id, 10) });
 }
 
+/* ---------- Aurora Reina (slot 6×5 con cascada) ---------- */
+
+// Candado por jugador: serializa giros / compra de bonus para que dos requests
+// simultáneos no puedan jugar el mismo giro gratis dos veces.
+const auroraLocks = new Map();
+function withAuroraLock(userId, fn) {
+  const prev = auroraLocks.get(userId) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => {},
+    () => {},
+  );
+  auroraLocks.set(userId, tail);
+  tail.then(() => {
+    if (auroraLocks.get(userId) === tail) auroraLocks.delete(userId);
+  });
+  return run;
+}
+
+function getAuroraBonusRow(userId) {
+  const row = db.prepare('SELECT * FROM aurora_bonus WHERE user_id = ?').get(userId);
+  if (!row || Number(row.spins_left) <= 0) return null;
+  return row;
+}
+
+function auroraBonusState(row) {
+  if (!row) return null;
+  return {
+    active: true,
+    spinsLeft: Number(row.spins_left),
+    mult: Number(row.mult),
+    betCents: Number(row.bet_cents),
+    ante: Number(row.ante) === 1,
+    totalWinCents: Number(row.total_win_cents),
+    source: row.source,
+  };
+}
+
+function publicAuroraState(bonus) {
+  if (!bonus) return null;
+  return {
+    active: true,
+    spinsLeft: Number(bonus.spinsLeft),
+    mult: Number(bonus.mult),
+    betCents: Number(bonus.betCents),
+    ante: !!bonus.ante,
+    totalWinCents: Number(bonus.totalWinCents || 0),
+    source: bonus.source || 'natural',
+  };
+}
+
+function auroraLogSpin(playerId, row) {
+  try {
+    db.prepare(
+      `INSERT INTO aurora_spins
+         (player_id, mode, bet_cents, charged_cents, win_cents, multiplier, orb_sum, max_scatters, cascades,
+          free_spins_left, bonus_total_cents, bet_tx_id, win_tx_id, round_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      playerId,
+      row.mode,
+      row.betCents,
+      row.chargedCents,
+      row.winCents,
+      row.multiplier,
+      row.orbSum,
+      row.maxScatters,
+      row.cascades,
+      row.freeSpinsLeft ?? null,
+      row.bonusTotalCents ?? null,
+      row.betTxId ?? null,
+      row.winTxId ?? null,
+      row.roundId ?? null,
+      nowIso(),
+    );
+  } catch (err) {
+    console.error('[aurora] no se pudo guardar la tirada en aurora_spins:', err);
+  }
+}
+
+function auroraRecentSpins(playerId, limit = 10) {
+  try {
+    return db
+      .prepare(
+        `SELECT id, mode, bet_cents, charged_cents, win_cents, multiplier, orb_sum, max_scatters, cascades,
+                free_spins_left, created_at
+           FROM aurora_spins WHERE player_id = ? ORDER BY id DESC LIMIT ?`,
+      )
+      .all(playerId, limit)
+      .map((r) => ({
+        id: Number(r.id),
+        mode: r.mode,
+        betCents: Number(r.bet_cents),
+        chargedCents: Number(r.charged_cents),
+        winCents: Number(r.win_cents),
+        multiplier: Number(r.multiplier),
+        orbSum: Number(r.orb_sum),
+        maxScatters: Number(r.max_scatters),
+        cascades: Number(r.cascades),
+        freeSpinsLeft: r.free_spins_left == null ? null : Number(r.free_spins_left),
+        createdAt: r.created_at,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function abortAuroraSpin(res, { user, chargedCents, betCents, transactionId, rollbackAfterBet, reason }) {
+  console.error(`[aurora] giro ${transactionId} abortado (${reason}); rollback del bet`);
+  try {
+    const rb = await rollbackBetWithRetry({ playerId: user.id, originalTransactionId: transactionId, prefix: 'aur-r' });
+    return ownGameError(res, 500, 'SPIN_ABORTED', 'No se pudo acreditar el premio. Te devolvimos la apuesta.', {
+      rolledBack: true,
+      balanceCents: rb.balanceCents,
+      betCents: chargedCents,
+      baseBetCents: betCents,
+      transactionId,
+    });
+  } catch (err) {
+    console.error(`[aurora] ROLLBACK FALLÓ para ${transactionId}:`, err);
+    return ownGameError(
+      res,
+      500,
+      'ROLLBACK_FAILED',
+      'No se pudo acreditar el premio ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+      { rolledBack: false, balanceCents: rollbackAfterBet, betCents: chargedCents, baseBetCents: betCents, transactionId },
+    );
+  }
+}
+
+async function handleAuroraSpin(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Aurora Reina.');
+  const parsed = await readJsonRequest(req);
+  if (!parsed.ok) return ownGameError(res, 400, 'INVALID_BET', `${parsed.message} Mandá { betCents, ante? }.`);
+  if (Number(user.frozen) === 1) {
+    return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+  }
+  return withAuroraLock(user.id, async () => {
+    try {
+      const bonusRow = getAuroraBonusRow(user.id);
+      if (bonusRow) return await auroraFreeSpin(res, user, bonusRow);
+      return await auroraBaseSpin(res, user, parsed.body);
+    } catch (err) {
+      console.error('[aurora] error inesperado en giro:', err);
+      if (!res.headersSent) {
+        return ownGameError(res, 500, 'INTERNAL_ERROR', 'No se pudo completar el giro. Intentá de nuevo.');
+      }
+    }
+  });
+}
+
+async function auroraBaseSpin(res, user, body) {
+  const betCheck = validateAuroraBet(body.betCents);
+  if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
+  if (body.ante !== undefined && typeof body.ante !== 'boolean') {
+    return ownGameError(res, 400, 'INVALID_BET', 'ante tiene que ser booleano (true o false).');
+  }
+  const ante = body.ante === true;
+  const betCents = body.betCents;
+  const chargedCents = ante ? auroraAnteBetCents(betCents) : betCents;
+  const playerId = user.id;
+  const transactionId = `aur-${randomHex()}`;
+  const roundId = `aur-${randomHex(8)}`;
+
+  // 1) Bet firmado por HTTP real. Si el wallet lo rechaza, no se movió nada.
+  let bet;
+  try {
+    bet = await signedWalletCall('/api/wallet/bet', {
+      transaction_id: transactionId,
+      player_id: playerId,
+      round_id: roundId,
+      game: AURORA_GAME_ID,
+      amount: chargedCents,
+    });
+  } catch (err) {
+    return walletBetErrorResponse(res, err, 'aurora');
+  }
+
+  // 2) La apuesta ya salió: cualquier falla de acá en más dispara rollback.
+  let outcome;
+  try {
+    outcome = auroraPlayBaseSpin(AURORA, betCents, { ante, detail: true, grid: AURORA_TEST_FORCE_GRID });
+  } catch (err) {
+    console.error('[aurora] sorteo falló:', err);
+    return abortAuroraSpin(res, {
+      user,
+      chargedCents,
+      betCents,
+      transactionId,
+      rollbackAfterBet: bet.balanceCents,
+      reason: `RNG_FAILED: ${err.message}`,
+    });
+  }
+
+  // 3) Premio: un solo win firmado por el total de la tirada (ya multiplicado y capeado).
+  let balanceCents = bet.balanceCents;
+  let winTxId = null;
+  const winCents = outcome.winCents;
+  if (winCents > 0) {
+    try {
+      if (AURORA_TEST_FAIL_WIN) {
+        throw new WalletCallError('TEST_FAIL_WIN', 'Falla simulada del win (hook de test)');
+      }
+      const win = await signedWalletCall('/api/wallet/win', {
+        transaction_id: `aur-w-${randomHex()}`,
+        player_id: playerId,
+        round_id: roundId,
+        game: AURORA_GAME_ID,
+        amount: winCents,
+      });
+      balanceCents = win.balanceCents;
+      winTxId = win.transactionId;
+    } catch (err) {
+      console.error('[aurora] wallet win falló:', err);
+      return abortAuroraSpin(res, {
+        user,
+        chargedCents,
+        betCents,
+        transactionId,
+        rollbackAfterBet: bet.balanceCents,
+        reason: `WIN_FAILED: ${err.code || err.message}`,
+      });
+    }
+  }
+
+  // 4) Bonus natural: 4+ guardianas → 12 giros gratis persistidos por jugador.
+  const now = nowIso();
+  if (outcome.triggered) {
+    try {
+      db.prepare(
+        `INSERT INTO aurora_bonus
+           (user_id, spins_left, mult, bet_cents, ante, total_win_cents, source, round_id, bet_tx_id, created_at, updated_at)
+         VALUES (?, ?, 0, ?, ?, 0, 'natural', ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           spins_left = excluded.spins_left, mult = 0, bet_cents = excluded.bet_cents, ante = excluded.ante,
+           total_win_cents = 0, source = 'natural', round_id = excluded.round_id, bet_tx_id = excluded.bet_tx_id,
+           created_at = excluded.created_at, updated_at = excluded.updated_at`,
+      ).run(playerId, AURORA_FREE_SPINS, betCents, ante ? 1 : 0, roundId, transactionId, now, now);
+    } catch (err) {
+      console.error('[aurora] no se pudo guardar el bonus natural:', err);
+    }
+  }
+
+  auroraLogSpin(playerId, {
+    mode: 'base',
+    betCents,
+    chargedCents,
+    winCents,
+    multiplier: outcome.multiplier,
+    orbSum: outcome.orbSum,
+    maxScatters: outcome.maxScatters,
+    cascades: outcome.cascadeCount,
+    freeSpinsLeft: outcome.triggered ? AURORA_FREE_SPINS : null,
+    bonusTotalCents: null,
+    betTxId: transactionId,
+    winTxId,
+    roundId,
+  });
+
+  const rowAfter = getAuroraBonusRow(playerId);
+  return json(res, 200, {
+    ...outcome,
+    bonus: publicAuroraState(auroraBonusState(rowAfter)),
+    balanceCents,
+    chargedCents,
+    transactionId,
+    winTransactionId: winTxId,
+    roundId,
+  });
+}
+
+async function auroraFreeSpin(res, user, bonusRow) {
+  const playerId = user.id;
+  const state = {
+    spinsLeft: Number(bonusRow.spins_left),
+    mult: Number(bonusRow.mult),
+    betCents: Number(bonusRow.bet_cents),
+    ante: Number(bonusRow.ante) === 1,
+    totalWinCents: Number(bonusRow.total_win_cents),
+  };
+  const roundId = bonusRow.round_id || `aur-br-${randomHex(8)}`;
+  let outcome;
+  try {
+    outcome = auroraPlayFreeSpin(AURORA, state, { detail: true, grid: AURORA_TEST_FORCE_FREE_GRID });
+  } catch (err) {
+    console.error('[aurora] giro gratis falló:', err);
+    return ownGameError(res, 500, 'SPIN_FAILED', 'No se pudo completar el giro gratis. Intentá de nuevo.', {
+      bonus: publicAuroraState(auroraBonusState(bonusRow)),
+      balanceCents: Number(user.balance_cents),
+    });
+  }
+
+  // Los giros gratis NO debitan apuesta: solo acreditan el premio (si hay).
+  const winCents = outcome.winCents;
+  let balanceCents = Number(user.balance_cents);
+  let winTxId = null;
+  if (winCents > 0) {
+    try {
+      if (AURORA_TEST_FAIL_WIN) {
+        throw new WalletCallError('TEST_FAIL_WIN', 'Falla simulada del win (hook de test)');
+      }
+      const win = await signedWalletCall('/api/wallet/win', {
+        transaction_id: `aur-fw-${randomHex()}`,
+        player_id: playerId,
+        round_id: roundId,
+        game: AURORA_GAME_ID,
+        amount: winCents,
+      });
+      balanceCents = win.balanceCents;
+      winTxId = win.transactionId;
+    } catch (err) {
+      console.error('[aurora] wallet win (giro gratis) falló:', err);
+      return ownGameError(res, 502, 'WIN_FAILED', 'No se pudo acreditar el premio del giro gratis. No se descontó nada: intentá de nuevo.', {
+        balanceCents,
+        bonus: publicAuroraState(auroraBonusState(bonusRow)),
+      });
+    }
+  }
+
+  // Persistir el avance del bonus (o borrarlo si terminó).
+  const now = nowIso();
+  try {
+    if (outcome.ended) {
+      db.prepare('DELETE FROM aurora_bonus WHERE user_id = ?').run(playerId);
+    } else {
+      db.prepare('UPDATE aurora_bonus SET spins_left = ?, mult = ?, total_win_cents = ?, updated_at = ? WHERE user_id = ?').run(
+        outcome.spinsLeftAfter,
+        outcome.multAfter,
+        outcome.bonusTotalWinCents,
+        now,
+        playerId,
+      );
+    }
+  } catch (err) {
+    console.error('[aurora] no se pudo actualizar aurora_bonus:', err);
+  }
+
+  auroraLogSpin(playerId, {
+    mode: 'free',
+    betCents: state.betCents,
+    chargedCents: 0,
+    winCents,
+    multiplier: outcome.multiplier,
+    orbSum: outcome.orbSum,
+    maxScatters: outcome.maxScatters,
+    cascades: outcome.cascadeCount,
+    freeSpinsLeft: outcome.spinsLeftAfter,
+    bonusTotalCents: outcome.bonusTotalWinCents,
+    betTxId: null,
+    winTxId,
+    roundId,
+  });
+
+  const rowAfter = getAuroraBonusRow(playerId);
+  return json(res, 200, {
+    ...outcome,
+    bonus: publicAuroraState(auroraBonusState(rowAfter)),
+    balanceCents,
+    chargedCents: 0,
+    transactionId: winTxId,
+    betTransactionId: null,
+    winTransactionId: winTxId,
+    roundId,
+  });
+}
+
+async function handleAuroraBuyBonus(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para comprar tiradas gratis.');
+  const parsed = await readJsonRequest(req);
+  if (!parsed.ok) return ownGameError(res, 400, 'INVALID_BET', `${parsed.message} Mandá { betCents }.`);
+  if (Number(user.frozen) === 1) {
+    return ownGameError(res, 403, 'ACCOUNT_FROZEN', 'Tu cuenta está congelada: no podés jugar.');
+  }
+  const body = parsed.body;
+  return withAuroraLock(user.id, async () => {
+    try {
+      const active = getAuroraBonusRow(user.id);
+      if (active) {
+        return ownGameError(res, 409, 'BONUS_ACTIVE', 'Ya tenés tiradas gratis activas: termínalas antes de comprar otro bonus.', {
+          bonus: publicAuroraState(auroraBonusState(active)),
+        });
+      }
+      const betCheck = validateAuroraBet(body.betCents);
+      if (!betCheck.ok) return ownGameError(res, 400, 'INVALID_BET', betCheck.message);
+      const betCents = body.betCents;
+      const costCents = auroraBuyBonusCostCents(betCents);
+      const playerId = user.id;
+      const transactionId = `aur-b-${randomHex()}`;
+      const roundId = `aur-br-${randomHex(8)}`;
+
+      if (Number(user.balance_cents) < costCents) {
+        return ownGameError(res, 400, 'INSUFFICIENT_FUNDS', 'Saldo insuficiente para comprar el bonus.');
+      }
+
+      // 1) Débito firmado por 100× la apuesta.
+      let bet;
+      try {
+        bet = await signedWalletCall('/api/wallet/bet', {
+          transaction_id: transactionId,
+          player_id: playerId,
+          round_id: roundId,
+          game: AURORA_GAME_ID,
+          amount: costCents,
+        });
+      } catch (err) {
+        return walletBetErrorResponse(res, err, 'aurora');
+      }
+
+      // 2) Estado del bonus: mismos 12 giros gratis que el bonus natural.
+      const now = nowIso();
+      try {
+        db.prepare(
+          `INSERT INTO aurora_bonus
+             (user_id, spins_left, mult, bet_cents, ante, total_win_cents, source, round_id, bet_tx_id, created_at, updated_at)
+           VALUES (?, ?, 0, ?, 0, 0, 'buy', ?, ?, ?, ?)`,
+        ).run(playerId, AURORA_FREE_SPINS, betCents, roundId, transactionId, now, now);
+      } catch (err) {
+        console.error('[aurora] no se pudo guardar el bonus comprado:', err);
+        try {
+          const rb = await rollbackBetWithRetry({ playerId, originalTransactionId: transactionId, prefix: 'aur-r' });
+          return ownGameError(res, 500, 'BONUS_ABORTED', 'No se pudo activar el bonus. Te devolvimos la apuesta.', {
+            rolledBack: true,
+            balanceCents: rb.balanceCents,
+            betCents: costCents,
+            transactionId,
+          });
+        } catch (rbErr) {
+          console.error(`[aurora] ROLLBACK FALLÓ para bonus ${transactionId}:`, rbErr);
+          return ownGameError(
+            res,
+            500,
+            'ROLLBACK_FAILED',
+            'No se pudo activar el bonus ni revertir la apuesta. Contactá a soporte con el ID de la transacción.',
+            { rolledBack: false, balanceCents: bet.balanceCents, betCents: costCents, transactionId },
+          );
+        }
+      }
+
+      const rowAfter = getAuroraBonusRow(playerId);
+      return json(res, 200, {
+        bonus: publicAuroraState(auroraBonusState(rowAfter)),
+        balanceCents: bet.balanceCents,
+        betCents,
+        chargedCents: costCents,
+        costCents,
+        transactionId,
+        roundId,
+      });
+    } catch (err) {
+      console.error('[aurora] error inesperado en comprar bonus:', err);
+      if (!res.headersSent) {
+        return ownGameError(res, 500, 'INTERNAL_ERROR', 'No se pudo comprar el bonus. Intentá de nuevo.');
+      }
+    }
+  });
+}
+
+function handleAuroraState(req, res, user) {
+  if (!user) return ownGameError(res, 401, 'UNAUTHORIZED', 'Iniciá sesión para jugar a Aurora Reina.');
+  const row = getAuroraBonusRow(user.id);
+  return json(res, 200, {
+    balanceCents: Number(user.balance_cents),
+    bonus: publicAuroraState(auroraBonusState(row)),
+    recent: auroraRecentSpins(user.id, 10),
+    config: {
+      minBetCents: AURORA_MIN_BET,
+      maxBetCents: AURORA_MAX_BET,
+      buyBonusMult: AURORA_BUY_MULT,
+      freeSpins: AURORA_FREE_SPINS,
+      retriggerSpins: AURORA_RETRIGGER,
+      scatterTrigger: AURORA_SCATTER_TRIGGER,
+      maxWinMultiplier: AURORA_MAX_WIN_MULT,
+      anteNum: AURORA_ANTE_NUM,
+      anteDen: AURORA_ANTE_DEN,
+      anteScatterMult: AURORA_ANTE_SCATTER_MULT,
+      rtp: AURORA.rtp,
+    },
+  });
+}
+
 /* ---------- Ruleta europea ---------- */
 
 async function handleRuletaSpin(req, res, user) {
@@ -9148,6 +10741,7 @@ const MIME = {
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
 };
 
 function serveFrom(res, pathname, prefix, rootDir, { cache = 'public, max-age=300', notFound = 'Not Found' } = {}) {
@@ -9369,6 +10963,30 @@ const server = http.createServer(async (req, res) => {
         return html(res, 200, pageRuleta(user));
       }
 
+      if (pathname === '/aurora') {
+        if (!user) return redirect(res, '/login');
+        const bonusRow = getAuroraBonusRow(user.id);
+        return html(
+          res,
+          200,
+          layout({
+            title: AURORA_GAME_NAME,
+            user,
+            bare: true,
+            bodyClass: 'aur-body',
+            body: renderAuroraPage({
+              user,
+              game: AURORA,
+              bonus: auroraBonusState(bonusRow),
+              recent: auroraRecentSpins(user.id, 10),
+              money,
+            }),
+          }),
+        );
+      }
+
+      if (pathname === '/api/aurora/state') return handleAuroraState(req, res, user);
+
       // Estado e historial de los juegos propios nuevos (JSON + sesión).
       if (pathname === '/api/crash/stream') return handleCrashStream(req, res, user);
       if (pathname === '/api/crash/state') return handleCrashState(req, res, user);
@@ -9472,6 +11090,11 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/crash/bet') return handleCrashBet(req, res, user);
       if (pathname === '/api/crash/cashout') return handleCrashCashout(req, res, user);
       if (pathname === '/api/ruleta/spin') return handleRuletaSpin(req, res, user);
+
+      // Aurora Reina: giro (base o gratis), compra de bonus y estado.
+      if (pathname === '/api/aurora/spin') return handleAuroraSpin(req, res, user);
+      if (pathname === '/api/aurora/buy-bonus') return handleAuroraBuyBonus(req, res, user);
+      if (pathname === '/api/aurora/state') return handleAuroraState(req, res, user);
 
       // Acciones de administración: solo admin autenticado.
       if (pathname === '/admin' || pathname.startsWith('/admin/') || pathname === '/audit/verify') {
@@ -9792,6 +11415,10 @@ server.listen(PORT, () => {
   console.log(
     `Juego propio: ${OWN_GAME_NAME} · RTP ${rtpPct}% (objetivo ${(OWN_GAME.targetRtp * 100).toFixed(2)}%, ` +
       `peso campana ${OWN_GAME.weights.campana}/${OWN_GAME.totalWeight}) · wallet ${walletBaseUrl()}`,
+  );
+  console.log(
+    `Juego propio: ${AURORA_GAME_NAME} · RTP ${(AURORA.rtp * 100).toFixed(2)}% (objetivo ${(AURORA.targetRtp * 100).toFixed(2)}%, ` +
+      `scatter ${AURORA.scatterWeight}/${AURORA.totalWeight.toFixed(1)}, 6×5 cascada, bonus ${AURORA_FREE_SPINS} giros)`,
   );
 });
 
