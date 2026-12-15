@@ -4,6 +4,14 @@
 (function () {
   'use strict';
   var BOOT = window.__AURORA_BOOT__ || {};
+  // FIX CRÍTICO: Asegurar que window.__AURORA_BOOT__ tenga valores por defecto
+  // si el servidor no los envía, para que los controles no se bloqueen
+  BOOT.initialBetCents = BOOT.initialBetCents || MIN_BET;
+  BOOT.auto = BOOT.auto !== undefined ? BOOT.auto : false;
+  BOOT.spinning = BOOT.spinning !== undefined ? BOOT.spinning : false;
+  BOOT.bonus = BOOT.bonus !== undefined ? BOOT.bonus : false;
+  BOOT.busy = BOOT.busy !== undefined ? BOOT.busy : false;
+  BOOT.prevMultiplier = BOOT.prevMultiplier !== undefined ? BOOT.prevMultiplier : 1;
   var CFG = BOOT.config || {};
   var SYM_FILE = {
     cuarzo: 'cuarzo', zafiro: 'zafiro', topacio: 'topacio', turquesa: 'turquesa',
