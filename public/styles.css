@@ -16537,9 +16537,9 @@ body.aur-body .wrap-bare { display: block; }
   }
   .aur-bet-info .aur-bet-chip svg { width: 17px; height: 17px; }
   .aur-bet-info strong { font-size: 16px; }
-  .aur-round { grid-row: 2; width: 44px; height: 44px; }
-  #aur-minus { grid-area: minus; justify-self: end; }
-  #aur-plus { grid-area: plus; justify-self: start; }
+  .aur-round { grid-row: 2; width: 44px; height: 44px; margin: 4px; }
+  #aur-minus { grid-area: minus; justify-self: end; margin-right: 8px; }
+  #aur-plus { grid-area: plus; justify-self: start; margin-left: 8px; }
   .aur-round i { width: 13px; height: 13px; }
   .aur-round i::before, .aur-round i::after { width: 13px; height: 2px; margin-top: -1px; }
   .aur-tools { grid-area: tools; display: flex; align-items: center; justify-content: center; gap: 12px; position: relative; }
