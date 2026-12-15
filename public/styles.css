@@ -16006,14 +16006,15 @@ body.aur-body .wrap-bare { display: block; }
   filter: drop-shadow(0 4px 5px rgba(0, 0, 0, 0.55));
   transition: transform 0.18s ease, filter 0.18s ease;
 }
-.aur-s-cuarzo { background-image: url('/public/aurora/cut/cuarzo.png'); background-size: auto 93%; }
-.aur-s-zafiro { background-image: url('/public/aurora/cut/zafiro.png'); background-size: auto 95%; }
-.aur-s-topacio { background-image: url('/public/aurora/cut/topacio.png'); background-size: auto 93%; }
-.aur-s-turquesa { background-image: url('/public/aurora/cut/turquesa.png'); background-size: auto 93%; }
-.aur-s-corazon { background-image: url('/public/aurora/cut/corazon.png'); background-size: auto 96%; }
-.aur-s-estrella { background-image: url('/public/aurora/cut/estrella.png'); background-size: auto 94%; }
-.aur-s-luna { background-image: url('/public/aurora/cut/luna.png'); background-size: auto 97%; }
-.aur-s-sol { background-image: url('/public/aurora/cut/sol.png'); background-size: auto 93%; }
+/* Gemas normalizadas a un canvas cuadrado 512x512 con el mismo tamano visible */
+.aur-s-cuarzo { background-image: url('/public/aurora/cut/cuarzo.png'); background-size: auto 100%; }
+.aur-s-zafiro { background-image: url('/public/aurora/cut/zafiro.png'); background-size: auto 100%; }
+.aur-s-topacio { background-image: url('/public/aurora/cut/topacio.png'); background-size: auto 100%; }
+.aur-s-turquesa { background-image: url('/public/aurora/cut/turquesa.png'); background-size: auto 100%; }
+.aur-s-corazon { background-image: url('/public/aurora/cut/corazon.png'); background-size: auto 100%; }
+.aur-s-estrella { background-image: url('/public/aurora/cut/estrella.png'); background-size: auto 100%; }
+.aur-s-luna { background-image: url('/public/aurora/cut/luna.png'); background-size: auto 100%; }
+.aur-s-sol { background-image: url('/public/aurora/cut/sol.png'); background-size: auto 100%; }
 .aur-s-orbe { background-image: url('/public/aurora/cut/orbe.png'); background-size: auto 116%; }
 .aur-s-guardiana { background-image: url('/public/aurora/cut/guardiana.png'); background-size: auto 98%; }
 .aur-orb-val {
