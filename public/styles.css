@@ -15904,16 +15904,18 @@ body.aur-body .wrap-bare { display: block; }
 }
 .aur-mult-total { display: flex; flex-direction: column; align-items: center; width: 100%; margin-top: 1px; }
 .aur-mult-label { font-size: 8.5px; font-weight: 800; letter-spacing: 0.2em; line-height: 1.4; color: rgba(216, 230, 230, 0.74); text-align: center; white-space: nowrap; }
+.aur-mult-total { min-width: 120px; }
 .aur-mult-value {
   display: flex; align-items: baseline; justify-content: center;
-  font-family: 'Aurora Cinzel', Georgia, serif; font-weight: 900; font-size: 58px; line-height: 0.98; letter-spacing: -0.02em;
+  font-family: 'Aurora Cinzel', Georgia, serif; font-weight: 900; font-size: clamp(40px, 6vw, 72px); line-height: 0.98; letter-spacing: -0.02em;
   padding: 3px 0 5px;
   background: linear-gradient(180deg, #fff7dc 0%, #ffe294 32%, #edb64f 60%, #bd7d27 82%, #f7d889 100%);
   -webkit-background-clip: text; background-clip: text; color: transparent;
   filter: drop-shadow(0 3px 0 rgba(36, 18, 2, 0.85)) drop-shadow(0 0 16px rgba(255, 200, 90, 0.4));
   white-space: nowrap; max-width: 100%;
+  min-width: 80px;
 }
-.aur-mult-value .x { font-size: 0.58em; font-weight: 800; margin-right: 0.04em; transform: translateY(-0.14em); }
+.aur-mult-value .x { font-size: 0.7em; font-weight: 800; margin-right: 0.08em; transform: translateY(-0.1em); }
 .aur-panel-note { font-family: 'Aurora Cormorant', Georgia, serif; font-style: italic; font-weight: 500; font-size: 13.5px; line-height: 1.18; color: #b5c9c8; text-align: center; margin: 2px 4px 10px; min-height: 32px; }
 .aur-panel-foot { width: 100%; margin-top: auto; padding-top: 10px; border-top: 1px solid rgba(243, 201, 105, 0.17); display: flex; flex-direction: column; gap: 7px; }
 .aur-stat-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 8.5px; font-weight: 800; letter-spacing: 0.14em; color: rgba(190, 212, 214, 0.72); white-space: nowrap; min-height: 14px; }
