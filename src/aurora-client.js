@@ -67,6 +67,16 @@
 // Inicializar state.history como array vacío (seguridad)
 state.history = state.history || [];
 
+// Asegurar que todo el estado venga del BOOT del servidor (previene controles rotos)
+// Si el servidor no provee valores, usamos seguros por defecto
+state.spinning = BOOT.spinning || false;
+state.auto = BOOT.auto || false;
+state.bonus = BOOT.bonus || false;
+state.busy = BOOT.busy || false;
+state.betCents = BOOT.initialBetCents || MIN_BET;
+state.autoCount = BOOT.autoCount || 0;
+state.prevMultiplier = BOOT.prevMultiplier || 1;
+
 // Cargar estado guardado del localStorage.
  // Esta función es la fuente principal de balance: si hay un balance guardado
  // en localStorage, se usa en lugar del valor que envíe el server (evita que
