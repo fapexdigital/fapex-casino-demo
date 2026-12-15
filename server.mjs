@@ -1452,7 +1452,12 @@ function pageOwnGame(user) {
   var reduceMotion = false;
   try { reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
 
-  var reelsEl = document.getElementById('reels');
+  // --- Lógica "tocá de nuevo para apostar" ---
+  // El primer clic en una celda selecciona la ficha y muestra outline.
+  // El segundo clic efectúa la apuesta.
+  var lastClickedCell = null;
+  var clickCount = 0;
+  var clickTimeout = null;
   var reelEls = Array.prototype.slice.call(reelsEl.querySelectorAll('.own-reel'));
   var machineEl = document.getElementById('own-machine');
   var stageEl = document.getElementById('own-stage');
@@ -7747,7 +7752,39 @@ function pageRuleta(user) {
         return;
       }
       var cell = ev.target && ev.target.closest ? ev.target.closest('[data-bet-type]') : null;
-      if (cell) addBetFromCell(cell);
+      if (cell) {
+        // Lógica "tocá de nuevo para apostar"
+        if (lastClickedCell === cell) {
+          // Segundo clic en la misma celda: efectúa la apuesta
+          clearTimeout(clickTimeout);
+          clickTimeout = null;
+          lastClickedCell = null;
+          clickCount = 0;
+          addBetFromCell(cell);
+        } else {
+          // Primer clic: seleccionar la celda y programar apuesta después de un timeout
+          clearTimeout(clickTimeout);
+          clickTimeout = setTimeout(function () {
+            lastClickedCell = null;
+            clickCount = 0;
+          }, 1000);
+          if (lastClickedCell) {
+            clickCount++;
+            if (clickCount >= 2 && lastClickedCell === cell) {
+              // Doble clic detectado
+              clearTimeout(clickTimeout);
+              clickTimeout = null;
+              lastClickedCell = null;
+              clickCount = 0;
+              addBetFromCell(cell);
+            }
+          } else {
+            lastClickedCell = cell;
+            clickCount = 1;
+          }
+        }
+        return;
+      }
     });
     board.addEventListener('contextmenu', function (ev) {
       var zone = ev.target && ev.target.closest ? ev.target.closest('.rlt-zone') : null;
