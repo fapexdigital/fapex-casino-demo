@@ -6775,11 +6775,11 @@ main.wrap:has(.crash-shell) {
   width: 0;
   height: 0;
   transform: translateX(-50%);
-  border-left: 9px solid transparent;
-  border-right: 9px solid transparent;
-  border-top: 16px solid var(--gold);
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
-  opacity: 0.28;
+  border-left: 12px solid transparent;
+  border-right: 12px solid transparent;
+  border-top: 22px solid var(--gold);
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.8));
+  opacity: 1;
 }
 
 .rlt-wheel-orbit {
@@ -15732,6 +15732,11 @@ body.aur-body .wrap-bare { display: block; }
   background: #040b10; color: var(--aur-cream);
   font-family: 'Aurora Manrope', system-ui, -apple-system, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 .aur-app [hidden] { display: none !important; }
 .aur-app :where(button) { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
@@ -16320,8 +16325,9 @@ body.aur-body .wrap-bare { display: block; }
 .aur-modal-bet { padding-top: 30px; }
 .aur-bet-opts { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin: 16px 0 10px; }
 .aur-bet-opt {
-  height: 46px; border-radius: 12px; font-family: 'Aurora Cinzel', Georgia, serif; font-weight: 800; font-size: 14px;
+  height: 46px; border-radius: 12px; font-family: 'Aurora Cinzel', Georgia, serif; font-weight: 800; font-size: clamp(12px, 0.8vw + 12px, 14px);
   color: #efe2ff; background: rgba(168, 121, 255, 0.1); border: 1px solid rgba(196, 164, 255, 0.3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 6px;
   transition: transform 0.1s, background 0.15s, border-color 0.15s;
 }
 .aur-bet-opt:hover { background: rgba(168, 121, 255, 0.2); }
@@ -16448,7 +16454,7 @@ body.aur-body .wrap-bare { display: block; }
 /* Teléfonos verticales: una columna, scroll natural, controles en dos filas */
 @media (max-width: 760px) and (orientation: portrait) {
   body.aur-body { overflow-y: auto; overflow-x: hidden; }
-  html { overflow-x: hidden; }
+  html { overflow-x: hidden; touch-action: manipulation; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
   .aur-fx { display: none; }
   .aur-bg { transform: none; }
   .aur-app { position: relative; height: auto; min-height: var(--vvh, 100vh); overflow-x: clip; overflow-y: visible; padding-bottom: 8px; }

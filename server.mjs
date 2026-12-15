@@ -893,10 +893,10 @@ function ownGamesShowcase() {
       <p class="eyebrow">Hechos en casa</p>
       <h2>Juegos propios <span class="count">4</span></h2>
     </div>
-    <span class="muted small">Saldo real de la demo · wallet API firmado · resultados del servidor</span>
+    <span class="muted small">Saldo ficticio de la demo · wallet API firmado · resultados del servidor</span>
   </div>
   <div class="own-cards">
-    <a class="own-card" href="/juego" aria-label="Jugar Frutas 3x3 con saldo real de la demo">
+    <a class="own-card" href="/juego" aria-label="Jugar Frutas 3x3 con saldo ficticio de la demo">
       <span class="own-card-art own-card-art-cover own-card-cover-frutas" aria-hidden="true">
         <img class="own-card-art-bg own-card-art-bg-frutas" src="/public/own-covers/frutas-preview.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
         <span class="own-card-art-shade own-card-art-shade-frutas" aria-hidden="true"></span>
@@ -916,7 +916,7 @@ function ownGamesShowcase() {
       <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
     </a>
 
-    <a class="own-card" href="/crash" aria-label="Jugar Crash con saldo real de la demo">
+    <a class="own-card" href="/crash" aria-label="Jugar Crash con saldo ficticio de la demo">
       <span class="own-card-art own-card-art-crash own-card-art-cover" aria-hidden="true">
         <img class="own-card-art-bg" src="/public/own-covers/crash-preview.webp" alt="" loading="lazy" decoding="async" />
         <img class="own-card-art-title" src="/public/own-covers/crash-title.webp" alt="" loading="lazy" decoding="async" />
@@ -935,7 +935,7 @@ function ownGamesShowcase() {
       <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
     </a>
 
-    <a class="own-card" href="/ruleta" aria-label="Jugar Ruleta europea con saldo real de la demo">
+    <a class="own-card" href="/ruleta" aria-label="Jugar Ruleta europea con saldo ficticio de la demo">
       <span class="own-card-art own-card-art-cover own-card-cover-ruleta" aria-hidden="true">
         <img class="own-card-art-bg own-card-art-bg-ruleta" src="/public/own-covers/ruleta-preview.webp" alt="" width="1376" height="768" loading="lazy" decoding="async" />
         <span class="own-card-art-shade" aria-hidden="true"></span>
@@ -955,7 +955,7 @@ function ownGamesShowcase() {
       <span class="own-card-cta">Jugar ahora ${icon('arrow-right')}</span>
     </a>
 
-    <a class="own-card" href="/aurora" aria-label="Jugar Aurora Reina con saldo real de la demo">
+    <a class="own-card" href="/aurora" aria-label="Jugar Aurora Reina con saldo ficticio de la demo">
       <span class="own-card-art own-card-art-cover own-card-cover-aurora" aria-hidden="true">
         <img class="own-card-art-bg own-card-art-bg-aurora" src="/public/own-covers/aurora-preview.png" alt="" width="1366" height="650" loading="lazy" decoding="async" />
         <span class="own-card-art-shade own-card-art-shade-aurora" aria-hidden="true"></span>
@@ -1338,8 +1338,8 @@ function pageOwnGame(user) {
   <div class="own-banner" role="note">
     ${icon('shield')}
     <div>
-      <strong>Juego propio. Este SÍ usa tu saldo real de la demo. RTP configurable.</strong>
-      <span class="own-banner-meta">Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} · Apuesta ${money(OWN_GAME_MIN_BET)} a ${money(OWN_GAME_MAX_BET)}</span>
+      <strong>Juego propio. Este SÍ usa tu saldo ficticio de la demo. RTP configurable.</strong>
+      <span class="own-banner-meta">Juego propio · usa tu saldo ficticio de la demo · RTP ${rtpPct} · Apuesta ${money(OWN_GAME_MIN_BET)} a ${money(OWN_GAME_MAX_BET)}</span>
     </div>
   </div>
 
@@ -2791,7 +2791,7 @@ function pageCrash(user) {
 
       <div class="crash-stage-info">
         <h1 class="crash-info-title"><img src="/public/own-covers/crash-title.webp" alt="${escapeHtml(CRASH_GAME_NAME)}" width="1376" height="768" /></h1>
-        <span class="crash-info-aviso">${icon('shield')} Juego propio · usa tu saldo real de la demo · RTP ${rtpShort}</span>
+        <span class="crash-info-aviso">${icon('shield')} Juego propio · usa tu saldo ficticio de la demo · RTP ${rtpShort}</span>
         <span class="crash-info-limits">Apuesta ${money(CRASH_MIN_BET)} – ${money(CRASH_MAX_BET)} · Ronda compartida · El servidor sortea el crash antes de arrancar</span>
       </div>
 
@@ -2944,7 +2944,7 @@ function pageCrash(user) {
         </div>
       </div>
 
-      <p class="crash-mobile-aviso">Juego propio · usa tu saldo real de la demo · RTP ${rtpShort} · Apuesta ${money(CRASH_MIN_BET)} a ${money(CRASH_MAX_BET)}</p>
+      <p class="crash-mobile-aviso">Juego propio · usa tu saldo ficticio de la demo · RTP ${rtpShort} · Apuesta ${money(CRASH_MIN_BET)} a ${money(CRASH_MAX_BET)}</p>
       <div class="crash-pills-wrap">
         <div class="crash-pills-head">
           <span class="filter-label">Últimos multiplicadores</span>
@@ -5463,7 +5463,7 @@ function pageRuleta(user) {
       <button type="button" class="rlt-pager-dot" data-page="2" aria-label="Pantalla 2: Paño"><i aria-hidden="true"></i><span>Paño</span></button>
       <button type="button" class="rlt-pager-dot" data-page="3" aria-label="Pantalla 3: Pista"><i aria-hidden="true"></i><span>Pista</span></button>
     </nav>
-    <div class="rlt-sr-only">Juego propio. Este SÍ usa tu saldo real de la demo. Juego propio · usa tu saldo real de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</div>
+    <div class="rlt-sr-only">Juego propio. Este SÍ usa tu saldo ficticio de la demo. Juego propio · usa tu saldo ficticio de la demo · RTP ${rtpPct} % · Fichas de ${money(RULETA_MIN_CHIP)} a ${money(RULETA_MAX_CHIP)} · hasta ${RULETA_MAX_BETS} fichas por giro · El número lo sortea el servidor</div>
     <div class="rlt-console-top">
       <div class="rlt-side-left">
         <div class="rlt-game-title">
@@ -9892,23 +9892,15 @@ function crashEngineShutdown() {
 function crashValidateAutoCashout(raw) {
   if (raw == null) return { ok: true, value: null };
   if (typeof raw !== 'number' || !Number.isInteger(raw)) {
-    return { ok: false, message: 'El auto-cobro tiene que ser un número entero.' };
+    return { ok: false, message: 'El auto-cobro tiene que ser un número entero.' }
   }
-  // Rango expandido: de 1.01× a 1000.00×, con paso de 5 (5 = 0.05×) para evitar patrones exactos
-  const min = CRASH_AUTO_MIN_X100;
-  const max = CRASH_AUTO_MAX_X100;
-  const step = 5; // 5 centésimas = 0.05× de variación
-  if (raw < min || raw > max || raw % step !== 0) {
+  if (raw < CRASH_AUTO_MIN_X100 || raw > CRASH_AUTO_MAX_X100) {
     return {
       ok: false,
-      message: `El auto-cobro tiene que ser un entero en centésimas entre ${CRASH_AUTO_MIN_X100} (1.01×) y ${CRASH_AUTO_MAX_X100} (1000.00×), múltiplo de ${step} (0.05×).`,
+      message: `El auto-cobro tiene que ser un entero en centésimas entre ${CRASH_AUTO_MIN_X100} (1.01×) y ${CRASH_AUTO_MAX_X100} (1000.00×).`,
     };
   }
-  // Añadir pequeño jitter aleatorio (±1 step) para evitar patrones exactos entre bots
-  const jitter = Math.floor(Math.random() * 3) - 1; // -1, 0, o 1 step (±0.05×)
-  const jittered = raw + jitter * step;
-  if (jittered < min || jittered > max) return { ok: true, value: raw }; // no aplicar jitter si se sale del rango
-  return { ok: true, value: jittered };
+  return { ok: true, value: raw };
 }
 
 async function handleCrashBet(req, res, user) {

@@ -1051,7 +1051,14 @@
     updateUI();
     closeModal(betModal);
   }
-  function buildBetOptions() {
+  function formatBetCents(cents) {
+  // Formatea solo el número sin símbolo de moneda
+  // Usa el formato es-AR sin la parte de moneda para que sea solo el número
+  const fm = new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return fm.format(cents / 100);
+}
+
+function buildBetOptions() {
     if (!betOptsEl) return;
     betOptsEl.textContent = '';
     BET_STEPS.forEach(function (v) {
@@ -1060,7 +1067,7 @@
       b.className = 'aur-bet-opt';
       b.setAttribute('data-bet', String(v));
       b.setAttribute('aria-pressed', 'false');
-      b.textContent = money(v);
+      b.textContent = formatBetCents(v);
       b.addEventListener('click', function () { pickBet(v); });
       betOptsEl.appendChild(b);
     });
@@ -1179,7 +1186,69 @@
   }
 
   /* ---------------- eventos ---------------- */
-  btnSpin.addEventListener('click', function () { Sound.unlock(); doSpin(); });
+  let spinHeld = false;
+let spinHoldTimeout = null;
+
+// Toque corto: un giro. Mantener presionado: seguir girando hasta soltar.
+// Usa Pointer Events para funcionar con mouse y toque.
+function setupSpinButton() {
+  if (btnSpin.pointerEventsSetup) return;
+  btnSpin.pointerEventsSetup = true;
+
+  // Handler para puntero down (touch o mouse)
+  btnSpin.addEventListener('pointerdown', function (ev) {
+    if (state.spinning || state.bonus || state.busy || state.auto) return;
+    ev.preventDefault();
+    spinHeld = true;
+    btnSpin.classList.add('is-held');
+    // Si es toque corto, hacer girar después de un pequeño delay
+    spinHoldTimeout = setTimeout(function () {
+      if (spinHeld && !state.spinning) doSpin();
+    }, 150); // 150 ms delay para distinguir toque corto de mantener
+  });
+
+  // Handler para puntero up (soltar)
+  document.addEventListener('pointerup', function (ev) {
+    if (spinHeld) {
+      clearTimeout(spinHoldTimeout);
+      spinHoldTimeout = null;
+      spinHeld = false;
+      btnSpin.classList.remove('is-held');
+      // Si el puntero se suelto sobre el botón, hacer cashout si se estaba manteniendo
+      // pero por ahora solo cancelamos el giro mantenido
+    }
+  });
+
+  // Handler para puntero leave (sacar el dedo/fuera del botón)
+  btnSpin.addEventListener('pointerleave', function () {
+    clearTimeout(spinHoldTimeout);
+    spinHoldTimeout = null;
+    spinHeld = false;
+    btnSpin.classList.remove('is-held');
+  });
+
+  // Prevenir menú contextual y selección de texto
+  btnSpin.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+  btnSpin.style.touchAction = 'manipulation';
+}
+
+// Llama al setup cuando el DOM esté listo
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', setupSpinButton);
+} else {
+  setupSpinButton();
+}
+
+// Actualizar el listener de click existente para que sea compatible
+btnSpin.removeEventListener('click', function () { Sound.unlock(); doSpin(); });
+btnSpin.addEventListener('click', function (ev) {
+  // Click rápido (sin mantener): hacer un giro único
+  if (!ev.defaultPrevented) {
+    ev.preventDefault();
+    Sound.unlock();
+    doSpin();
+  }
+});
   btnMinus.addEventListener('click', function () { stepBet(-1); });
   btnPlus.addEventListener('click', function () { stepBet(1); });
   btnTurbo.addEventListener('click', function () { setTurbo(!state.turbo); });
