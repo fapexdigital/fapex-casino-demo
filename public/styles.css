@@ -13691,7 +13691,7 @@ body.own-page .own-reel-cell {
   justify-content: center;
   width: 100%;
   height: 100%;
-  padding: 9%;
+  padding: 5%;
 }
 
 body.own-page .own-reel-cell img {
@@ -13705,6 +13705,9 @@ body.own-page .own-reel-cell img {
   user-select: none;
   -webkit-user-drag: none;
   transform-origin: 50% 55%;
+  /* Asegurar que las frutas sean visibles: ancho mínimo y sin comprimir */
+  min-width: 40px;
+  min-height: 40px;
 }
 
 /* Anula el viejo jitter CSS: ahora el movimiento lo hace la tira con rAF */
